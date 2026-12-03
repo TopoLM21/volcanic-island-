@@ -194,6 +194,10 @@ class IslandWindow(QMainWindow):
         self.ocean_visible.setToolTip("Скрыть или показать воду над рельефом дна")
         self.ocean_visible.toggled.connect(self.view.set_ocean_visible)
         scene_tools.addWidget(self.ocean_visible)
+        self.exaggerate_height = QCheckBox("Высота ×3")
+        self.exaggerate_height.setToolTip("Увеличить вертикальный масштаб для просмотра мелких форм рельефа")
+        self.exaggerate_height.toggled.connect(self._render)
+        scene_tools.addWidget(self.exaggerate_height)
         layout.addLayout(scene_tools)
         footer = QHBoxLayout()
         footer.setContentsMargins(14, 0, 10, 0)
@@ -368,6 +372,7 @@ class IslandWindow(QMainWindow):
             selected_vent=self.vent_choice.currentIndex(),
             water_contact=model.water_contact,
             basalt_thickness=model.basalt_thickness,
+            vertical_exaggeration=3.0 if self.exaggerate_height.isChecked() else 1.0,
             vent_flows=self.cycle.effective_flows if self.volcanism else [0.0] * len(model.vents),
         )
         area = np.count_nonzero(model.height > 0) * (model.cell_size / 1000) ** 2

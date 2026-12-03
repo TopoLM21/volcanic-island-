@@ -1,20 +1,21 @@
 """OpenGL view of the simulation's elevation grid."""
 
 from collections.abc import Iterable
-from math import radians, tan
+from math import isfinite, radians, tan
 
 import numpy as np
 from OpenGL import GL
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QVector3D
 from PySide6.QtWidgets import QApplication
-from pyqtgraph.opengl import GLLinePlotItem, GLMeshItem, GLScatterPlotItem, GLViewWidget
+from pyqtgraph.opengl import GLLinePlotItem, GLMeshItem, GLViewWidget
 
 
 SEA_Z = -0.005
-VERTICAL_EXAGGERATION = 3.0
 PRIMARY_VENT_COLOR = (1.0, 0.76, 0.31, 1.0)
 SECONDARY_VENT_COLOR = (0.39, 0.96, 0.88, 1.0)
+RING_ANGLES = np.linspace(0, 2 * np.pi, 33)
+RING_OFFSETS = np.column_stack((np.sin(RING_ANGLES), np.cos(RING_ANGLES)))
 
 
 def _blend(base: np.ndarray, color, weight: np.ndarray) -> np.ndarray:
@@ -41,6 +42,9 @@ class TerrainView(GLViewWidget):
         self.setBackgroundColor("#101b27")
         self._grid_shape = None
         self._vertices = None
+        self._vertical_exaggeration = 1.0
+        self._vent_points = np.empty((0, 2))
+        self._last_marker_scale = None
         self._placement_enabled = False
         self._placement_press = None
         self._terrain = GLMeshItem(computeNormals=False)
@@ -49,9 +53,8 @@ class TerrainView(GLViewWidget):
         self._water_sides = GLMeshItem(computeNormals=False, glOptions="translucent")
         self._water_sides.updateGLOptions({GL.GL_CULL_FACE: True})
         self._outline = GLLinePlotItem(color=(0.32, 0.57, 0.69, 0.72), glOptions="translucent")
-        self._stems = GLLinePlotItem(mode="lines", glOptions="translucent")
-        self._markers = GLScatterPlotItem(pxMode=True, glOptions="opaque")
-        layers = (self._terrain, self._stems, self._markers, self._ocean, self._water_sides, self._outline)
+        self._vent_rings = GLLinePlotItem(mode="lines", width=2.0, antialias=True, glOptions="translucent")
+        layers = (self._terrain, self._vent_rings, self._ocean, self._water_sides, self._outline)
         for depth, item in enumerate(layers):
             item.setDepthValue(depth)
             self.addItem(item)
@@ -134,18 +137,26 @@ class TerrainView(GLViewWidget):
         water_contact: np.ndarray | None = None,
         vent_flows: Iterable[float] | None = None,
         basalt_thickness: np.ndarray | None = None,
+        vertical_exaggeration: float = 1.0,
     ):
         """Update the meshes with elevation, cell size and cooled basalt thickness in metres."""
+        if not isfinite(vertical_exaggeration) or vertical_exaggeration <= 0:
+            raise ValueError("Vertical exaggeration must be finite and positive.")
         grid_changed = self._grid_shape != height.shape
         if grid_changed:
             self._build_grid(height.shape)
 
         self._cell_size = cell_size
         surface = height + lava
-        scaled = surface * (VERTICAL_EXAGGERATION / cell_size)
+        scaled = surface * (vertical_exaggeration / cell_size)
         self._vertices[:, 2] = scaled.ravel()
         if grid_changed:
             self.reset_camera()
+        elif vertical_exaggeration != self._vertical_exaggeration:
+            center = self.opts["center"]
+            center_z = center.z() * vertical_exaggeration / self._vertical_exaggeration
+            self.setCameraPosition(pos=QVector3D(center.x(), center.y(), center_z))
+        self._vertical_exaggeration = vertical_exaggeration
         self._terrain.setMeshData(
             vertexes=self._vertices,
             faces=self._faces,
@@ -226,31 +237,51 @@ class TerrainView(GLViewWidget):
     def _set_vent_markers(
         self, vents: Iterable[tuple[int, int]], selected_vent: int | None, vent_flows: Iterable[float] | None
     ):
-        points = np.asarray(tuple(vents), dtype=np.intp).reshape(-1, 2)
-        visible = len(points) > 0
-        self._stems.setVisible(visible)
-        self._markers.setVisible(visible)
-        if not visible:
+        self._vent_points = np.asarray(tuple(vents), dtype=np.intp).reshape(-1, 2)
+        count = len(self._vent_points)
+        self._vent_rings.setVisible(count > 0)
+        if not count:
             return
 
-        rows, cols = points.T
-        bases = self._vertices.reshape(*self._grid_shape, 3)[rows, cols].copy()
-        bases[:, 2] += 0.04
-        tips = bases.copy()
-        tips[:, 2] += 2.1
-        colors = np.tile(SECONDARY_VENT_COLOR, (len(tips), 1))
+        colors = np.tile(SECONDARY_VENT_COLOR, (count, 1))
         colors[0] = PRIMARY_VENT_COLOR
         if vent_flows is not None:
             idle = np.asarray(tuple(vent_flows)) <= 0
             colors[idle, :3] *= 0.59
-        sizes = np.full(len(tips), 8.0)
-        sizes[0] = 10.0
-        if selected_vent is not None and 0 <= selected_vent < len(sizes):
-            sizes[selected_vent] += 5.0
-        sizes *= self.devicePixelRatioF()
-        stems = np.stack((bases, tips), axis=1).reshape(-1, 3)
-        self._stems.setData(pos=stems, color=np.repeat(colors, 2, axis=0))
-        self._markers.setData(pos=tips, color=colors, size=sizes)
+        self._vent_radii = np.full(count, 5.0)
+        self._vent_radii[0] = 6.0
+        if selected_vent is not None and 0 <= selected_vent < count:
+            self._vent_radii[selected_vent] += 2.5
+        self._vent_ring_colors = np.repeat(colors, 2 * (len(RING_OFFSETS) - 1), axis=0)
+        self._last_marker_scale = None
+
+    def paintGL(self):
+        marker_scale = 2 * self.opts["distance"] * tan(radians(self.opts["fov"] / 2)) / max(1, self.width())
+        if len(self._vent_points) and marker_scale != self._last_marker_scale:
+            self._draw_vent_rings(marker_scale)
+        super().paintGL()
+
+    def _draw_vent_rings(self, marker_scale: float):
+        rows, cols = self._grid_shape
+        radii = np.minimum(self._vent_radii * marker_scale, 2.5)
+        ring = self._vent_points[:, None, :] + radii[:, None, None] * RING_OFFSETS[None, :, :]
+        y = np.clip(ring[..., 0], 0, rows - 1)
+        x = np.clip(ring[..., 1], 0, cols - 1)
+        row = np.minimum(np.floor(y).astype(np.intp), rows - 2)
+        col = np.minimum(np.floor(x).astype(np.intp), cols - 2)
+        dy, dx = y - row, x - col
+
+        # Use the terrain mesh's diagonal when interpolating each ring vertex.
+        heights = self._vertices[:, 2].reshape(self._grid_shape)
+        a, b = heights[row, col], heights[row, col + 1]
+        c, d = heights[row + 1, col], heights[row + 1, col + 1]
+        above_diagonal = a + (b - a) * dx + (d - b) * dy
+        below_diagonal = a + (d - c) * dx + (c - a) * dy
+        z = np.where(dx >= dy, above_diagonal, below_diagonal) + 0.045
+        vertices = np.stack((x - (cols - 1) / 2, y - (rows - 1) / 2, z), axis=-1)
+        segments = np.stack((vertices[:, :-1], vertices[:, 1:]), axis=2).reshape(-1, 3)
+        self._vent_rings.setData(pos=segments, color=self._vent_ring_colors)
+        self._last_marker_scale = marker_scale
 
     def mousePressEvent(self, event):
         if self._placement_enabled and event.button() == Qt.MouseButton.LeftButton:
