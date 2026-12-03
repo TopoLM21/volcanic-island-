@@ -1,20 +1,24 @@
 import argparse
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from secrets import randbelow
 
 import numpy as np
-from PySide6.QtCore import QLocale, QSignalBlocker, Qt, QTimer
+from PySide6.QtCore import QLocale, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QMainWindow,
+    QProgressDialog,
     QPushButton,
     QSpinBox,
     QStackedWidget,
@@ -22,7 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .model import IslandModel
+from .model import DEFAULT_CELL_SIZE, GRID_CELL_SIZES, IslandModel
 from .view import TerrainView
 from .volcano import EruptionCycle
 
@@ -30,10 +34,22 @@ from .volcano import EruptionCycle
 MAX_SEED = 2**31 - 1  # Largest seed accepted by Qt's integer input.
 
 
+class _CalculationDialog(QProgressDialog):
+    calculation_finished = Signal()
+
+    def reject(self):
+        # A model step commits terrain incrementally. Only its completion
+        # may dismiss this dialog and re-enable editing the same island.
+        pass
+
+    def closeEvent(self, event):
+        event.ignore()
+
+
 class IslandWindow(QMainWindow):
-    def __init__(self, seed: int | None = None) -> None:
+    def __init__(self, seed: int | None = None, cell_size: int = DEFAULT_CELL_SIZE) -> None:
         super().__init__()
-        self._load_scenario(randbelow(1_000_000) if seed is None else seed)
+        self._load_scenario(randbelow(1_000_000) if seed is None else seed, cell_size)
         self.volcanism = True
         self.locale = QLocale("ru_RU")
         self.placing: str | None = None
@@ -68,8 +84,8 @@ class IslandWindow(QMainWindow):
         title = QVBoxLayout()
         title.setSpacing(0)
         title.addWidget(QLabel("Вулканический остров", objectName="title"))
-        self.scenario_button = QPushButton(f"Сценарий {self.seed}…", objectName="scenario")
-        self.scenario_button.setToolTip("Создать новый остров или повторить сценарий по номеру")
+        self.scenario_button = QPushButton(self._scenario_caption(), objectName="scenario")
+        self.scenario_button.setToolTip("Выбрать сценарий и шаг сетки")
         self.scenario_button.clicked.connect(self._choose_scenario)
         title.addWidget(self.scenario_button, alignment=Qt.AlignmentFlag.AlignLeft)
         header.addLayout(title)
@@ -79,35 +95,61 @@ class IslandWindow(QMainWindow):
         self.height_value = self._add_metric(header, "Высшая точка")
         return header
 
-    def _load_scenario(self, seed: int) -> None:
-        model = IslandModel(seed=seed)
+    def _scenario_caption(self) -> str:
+        return f"Сценарий {self.seed}  ·  Сетка {self.model.cell_size:g} м…"
+
+    def _load_scenario(self, seed: int, cell_size: int) -> None:
+        model = IslandModel.from_cell_size(cell_size, seed=seed)
         cycle = EruptionCycle(model)
         self.seed, self.model, self.cycle = seed, model, cycle
 
     def _choose_scenario(self) -> None:
         running = self.timer.isActive()
         self.timer.stop()
-        suggested = randbelow(1_000_000)
-        if suggested == self.seed:
-            suggested = (suggested + 1) % 1_000_000
-        dialog = QInputDialog(self)
+        dialog = QDialog(self)
         dialog.setWindowTitle("Новый остров")
-        dialog.setLabelText(f"Текущий сценарий {self.seed}. Новый расчёт начнётся с нуля.\nНомер сценария")
-        dialog.setInputMode(QInputDialog.InputMode.IntInput)
-        dialog.setIntRange(0, MAX_SEED)
-        dialog.setIntValue(suggested)
-        dialog.setOkButtonText("Создать остров")
-        dialog.setCancelButtonText("Отмена")
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        seed_row = QHBoxLayout()
+        seed = QSpinBox()
+        seed.setAccessibleName("Номер сценария")
+        seed.setRange(0, MAX_SEED)
+        seed.setValue(self.seed)
+        seed_row.addWidget(seed, 1)
+        shuffle = QPushButton("Случайный номер")
+
+        def randomize_seed():
+            suggested = randbelow(1_000_000)
+            seed.setValue((suggested + 1) % 1_000_000 if suggested == seed.value() else suggested)
+
+        shuffle.clicked.connect(randomize_seed)
+        seed_row.addWidget(shuffle)
+        form.addRow("Номер сценария", seed_row)
+        spacing = QComboBox()
+        for metres in GRID_CELL_SIZES:
+            spacing.addItem(f"{metres} м", metres)
+        spacing.setCurrentIndex(spacing.findData(int(self.model.cell_size)))
+        spacing.setAccessibleName("Шаг сетки")
+        form.addRow("Шаг сетки", spacing)
+        layout.addLayout(form)
+        layout.addWidget(QLabel("Размер карты 10 × 10 км. Мелкая сетка требует больше времени на расчёт.\n"
+                                "При создании острова расчёт начнётся с нуля.", wordWrap=True))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Создать остров")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
         accepted = dialog.exec()
-        chosen_seed = dialog.intValue()
+        chosen_seed, chosen_spacing = seed.value(), spacing.currentData()
         dialog.deleteLater()
         if not accepted:
             if running:
                 self.timer.start()
             return
 
-        self._load_scenario(chosen_seed)
-        self.scenario_button.setText(f"Сценарий {self.seed}…")
+        self._load_scenario(chosen_seed, chosen_spacing)
+        self.scenario_button.setText(self._scenario_caption())
         self.run_button.setText("Старт")
         self.step_button.setEnabled(True)
         self.eruption_hours.setValue(6)
@@ -233,8 +275,7 @@ class IslandWindow(QMainWindow):
         self.phase_label = QLabel(objectName="section")
         self.phase_clock = QLabel(objectName="muted", wordWrap=True)
         phase_row.addWidget(self.phase_label)
-        phase_row.addWidget(self.phase_clock)
-        phase_row.addStretch()
+        phase_row.addWidget(self.phase_clock, 1)
         self.skip_phase = QPushButton()
         self.skip_phase.clicked.connect(self._advance_to_boundary)
         phase_row.addWidget(self.skip_phase)
@@ -306,13 +347,36 @@ class IslandWindow(QMainWindow):
                 hours = self.eruption_hours.value()
             else:
                 hours = self.repose_days.value() * 24
-            self.cycle.advance(min(hours, self.cycle.hours_to_next_phase))
+            self._calculate("Расчёт вулканизма…", self.cycle.advance, min(hours, self.cycle.hours_to_next_phase))
         else:
-            self.cycle.advance_erosion(self.erosion_years.value())
-        self._render()
+            years = self.erosion_years.value()
+            self._calculate(f"Расчёт эрозии за {self.locale.toString(years)} лет…", self.cycle.advance_erosion, years)
 
     def _advance_to_boundary(self) -> None:
-        self.cycle.advance_to_next_phase()
+        self._calculate("Расчёт до смены фазы…", self.cycle.advance_to_next_phase)
+
+    def _calculate(self, message, operation, *args) -> None:
+        # Submit the original model call intact so GUI responsiveness never
+        # changes the integrator steps or the scenario's random sequence.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            result = executor.submit(operation, *args)
+            if not wait((result,), timeout=0.25).done:
+                playing = self.timer.isActive()
+                self.timer.stop()
+                dialog = _CalculationDialog(message, "", 0, 0, self)
+                dialog.setWindowTitle("Вулканический остров")
+                dialog.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+                dialog.setWindowModality(Qt.WindowModality.WindowModal)
+                dialog.setCancelButton(None)
+                dialog.calculation_finished.connect(dialog.accept, Qt.ConnectionType.QueuedConnection)
+                result.add_done_callback(lambda _: dialog.calculation_finished.emit())
+                try:
+                    dialog.exec()
+                finally:
+                    dialog.deleteLater()
+                    if playing:
+                        self.timer.start()
+            result.result()
         self._render()
 
     def _select_vent(self, index: int) -> None:
@@ -406,8 +470,16 @@ class IslandWindow(QMainWindow):
             self.step_size.setCurrentIndex(0 if active else 1)
         else:
             self.phase_label.setText("Геологическая эрозия")
-            self.phase_clock.setText("Извержения приостановлены")
-            self.phase_clock.setToolTip("")
+            model = self.model
+            eroded = self.locale.toString(model.river_eroded_m3, "f", 0)
+            deposited = self.locale.toString(model.river_deposited_m3, "f", 0)
+            exported = self.locale.toString(model.river_exported_m3, "f", 0)
+            self.phase_clock.setText(f"Размыто ручьями {eroded} м³")
+            self.phase_clock.setToolTip(
+                f"За всё время ручьями размыто {eroded} м³.\n"
+                f"Отложено в долинах и устьях {deposited} м³.\n"
+                f"Унесено в открытое море или за край карты {exported} м³."
+            )
             self.step_size.setCurrentIndex(2)
         rates = cycle.effective_flows
         flow = rates[self.vent_choice.currentIndex()] if self.volcanism else 0.0
@@ -448,6 +520,10 @@ class IslandWindow(QMainWindow):
 def main() -> int:
     parser = argparse.ArgumentParser(description="Симулятор вулканического острова")
     parser.add_argument("--seed", type=int, metavar="N", help="номер сценария для повторного запуска")
+    parser.add_argument(
+        "--cell-size", type=int, choices=GRID_CELL_SIZES, default=DEFAULT_CELL_SIZE,
+        help=f"шаг сетки в метрах (по умолчанию {DEFAULT_CELL_SIZE})",
+    )
     args = parser.parse_args()
     if args.seed is not None and not 0 <= args.seed <= MAX_SEED:
         parser.error(f"номер сценария должен быть от 0 до {MAX_SEED}")
@@ -461,6 +537,6 @@ def main() -> int:
     palette.setColor(QPalette.ColorRole.Highlight, QColor("#4f655f"))
     app.setPalette(palette)
     app.setStyleSheet(Path(__file__).with_name("style.qss").read_text(encoding="utf-8"))
-    window = IslandWindow(seed=args.seed)
+    window = IslandWindow(seed=args.seed, cell_size=args.cell_size)
     window.show()
     return app.exec()

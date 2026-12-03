@@ -19,6 +19,8 @@ RING_OFFSETS = np.column_stack((np.sin(RING_ANGLES), np.cos(RING_ANGLES)))
 
 
 def _blend(base: np.ndarray, color, weight: np.ndarray) -> np.ndarray:
+    base = np.asarray(base, dtype=np.float32)
+    color = np.asarray(color, dtype=np.float32)
     return base + (color - base) * weight[..., None]
 
 
@@ -27,6 +29,12 @@ def _rgba(rgb: np.ndarray, alpha: float | np.ndarray = 1.0) -> np.ndarray:
     colors[..., :3] = np.clip(rgb, 0, 1)
     colors[..., 3] = alpha
     return colors.reshape(-1, 4)
+
+
+def _grid_faces(indexes: np.ndarray) -> np.ndarray:
+    a, b = indexes[:-1, :-1].ravel(), indexes[:-1, 1:].ravel()
+    c, d = indexes[1:, :-1].ravel(), indexes[1:, 1:].ravel()
+    return np.column_stack((a, b, d, a, d, c)).reshape(-1, 3)
 
 
 class TerrainView(GLViewWidget):
@@ -92,20 +100,22 @@ class TerrainView(GLViewWidget):
         for item in (self._ocean, self._water_sides, self._outline):
             item.setVisible(visible and self._vertices is not None)
 
-    def _build_grid(self, shape: tuple[int, int]):
+    def _build_grid(self, shape: tuple[int, int], cell_size: float):
         self._grid_shape = shape
         rows, cols = shape
         yy, xx = np.indices(shape, dtype=np.float32)
         rock_texture = np.random.default_rng(78).normal(0, 0.34, shape)
-        self._texture = np.clip(rock_texture, -1, 1)
-        self._ripples = 0.026 * np.sin(yy * 0.47 + 1.25 * np.sin(xx * 0.13))
+        self._texture = np.clip(rock_texture, -1, 1).astype(np.float32)
+        self._ripples = 0.026 * np.sin(yy * cell_size * 0.0047 + 1.25 * np.sin(xx * cell_size * 0.0013))
 
         indexes = np.arange(rows * cols, dtype=np.uint32).reshape(shape)
-        a = indexes[:-1, :-1].ravel()
-        b = indexes[:-1, 1:].ravel()
-        c = indexes[1:, :-1].ravel()
-        d = indexes[1:, 1:].ravel()
-        self._faces = np.column_stack((a, b, d, a, d, c)).reshape(-1, 3)
+        self._faces = _grid_faces(indexes)
+        # The sea is a flat plane with smoothly varying tint. Keep the terrain
+        # at full resolution and sample the water surface about every 100 m.
+        stride = max(1, round(100 / cell_size))
+        water_rows = np.r_[np.arange(0, rows - 1, stride), rows - 1]
+        water_cols = np.r_[np.arange(0, cols - 1, stride), cols - 1]
+        self._ocean_faces = _grid_faces(indexes[np.ix_(water_rows, water_cols)]) if stride > 1 else self._faces
         self._vertices = np.empty((rows * cols, 3), dtype=np.float32)
         self._vertices[:, 0] = xx.ravel() - (cols - 1) / 2
         self._vertices[:, 1] = yy.ravel() - (rows - 1) / 2
@@ -142,12 +152,14 @@ class TerrainView(GLViewWidget):
         """Update the meshes with elevation, cell size and cooled basalt thickness in metres."""
         if not isfinite(vertical_exaggeration) or vertical_exaggeration <= 0:
             raise ValueError("Vertical exaggeration must be finite and positive.")
-        grid_changed = self._grid_shape != height.shape
+        grid_changed = self._grid_shape != height.shape or self._cell_size != cell_size
         if grid_changed:
-            self._build_grid(height.shape)
+            self._build_grid(height.shape, cell_size)
 
         self._cell_size = cell_size
-        surface = height + lava
+        # OpenGL consumes 32-bit geometry and color. Keep the physics arrays
+        # untouched while limiting temporary allocations on the finer meshes.
+        surface = np.add(height, lava, dtype=np.float32)
         scaled = surface * (vertical_exaggeration / cell_size)
         self._vertices[:, 2] = scaled.ravel()
         if grid_changed:
@@ -169,7 +181,7 @@ class TerrainView(GLViewWidget):
         ocean += self._ripples[..., None]
         self._ocean.setMeshData(
             vertexes=self._ocean_vertices,
-            faces=self._faces,
+            faces=self._ocean_faces,
             vertexColors=_rgba(ocean, 0.22 + 0.13 * depth),
         )
         self._set_water_sides(ocean.reshape(-1, 3))
@@ -187,6 +199,8 @@ class TerrainView(GLViewWidget):
         self._water_sides.setMeshData(vertexes=side_vertices, faces=self._side_faces, vertexColors=side_colors)
 
     def _terrain_colors(self, surface, scaled, vegetation, lava, rivers, water_contact, basalt_thickness) -> np.ndarray:
+        vegetation = np.asarray(vegetation, dtype=np.float32)
+        lava = np.asarray(lava, dtype=np.float32)
         low_rock = np.array((0.43, 0.37, 0.31), dtype=np.float32)
         high_rock = np.array((0.52, 0.54, 0.53), dtype=np.float32)
         rgb = _blend(low_rock, high_rock, np.clip(surface / 520, 0, 1))
@@ -199,6 +213,7 @@ class TerrainView(GLViewWidget):
         rgb = _blend(rgb, np.array((0.53, 0.45, 0.34)), shoreline * (surface >= 0))
 
         if basalt_thickness is not None:
+            basalt_thickness = np.asarray(basalt_thickness, dtype=np.float32)
             coverage = -np.expm1(-np.maximum(basalt_thickness, 0) / 0.85)
             basalt = _blend(
                 np.array((0.095, 0.111, 0.127)),
@@ -219,6 +234,7 @@ class TerrainView(GLViewWidget):
         rgb *= (0.62 + 0.46 * np.clip(light, 0, 1))[..., None]
 
         if rivers is not None:
+            rivers = np.asarray(rivers, dtype=np.float32)
             river_opacity = 0.87 * np.clip(rivers, 0, 1) ** 0.65
             rgb = _blend(rgb, np.array((0.17, 0.59, 0.66)), river_opacity)
 
@@ -227,6 +243,7 @@ class TerrainView(GLViewWidget):
         hot = _blend(np.array((0.91, 0.14, 0.045)), np.array((1.0, 0.77, 0.23)), molten)
         rgb = _blend(rgb, hot, lava_opacity)
         if water_contact is not None:
+            water_contact = np.asarray(water_contact, dtype=np.float32)
             quench = np.clip(water_contact, 0, 1) ** 0.53
             nearby = np.pad(quench, 1)
             halo = np.maximum.reduce((nearby[:-2, 1:-1], nearby[2:, 1:-1], nearby[1:-1, :-2], nearby[1:-1, 2:]))
@@ -263,7 +280,7 @@ class TerrainView(GLViewWidget):
 
     def _draw_vent_rings(self, marker_scale: float):
         rows, cols = self._grid_shape
-        radii = np.minimum(self._vent_radii * marker_scale, 2.5)
+        radii = np.minimum(self._vent_radii * marker_scale, 250.0 / self._cell_size)
         ring = self._vent_points[:, None, :] + radii[:, None, None] * RING_OFFSETS[None, :, :]
         y = np.clip(ring[..., 0], 0, rows - 1)
         x = np.clip(ring[..., 1], 0, cols - 1)
@@ -322,8 +339,21 @@ class TerrainView(GLViewWidget):
         direction = np.array((ray.x(), ray.y(), ray.z()))
         direction /= np.linalg.norm(direction)
 
-        # Intersect the same triangles that are rendered in the view.
-        a, b, c = self._vertices[self._faces].transpose(1, 0, 2)
+        rows, cols = self._grid_shape
+        half_cols, half_rows = (cols - 1) / 2, (rows - 1) / 2
+        faces = self._faces
+        if abs(direction[2]) > 1e-7:
+            # Only terrain between the lowest and highest possible ray hits
+            # can contain the selected cell. Keep touching boundary triangles.
+            z = self._vertices[:, 2]
+            z_limits = np.array((z.min(), z.max()))
+            along_ray = np.maximum(0, (z_limits - origin[2]) / direction[2])
+            bounds = origin[:2] + along_ray[:, None] * direction[:2] + (half_cols, half_rows)
+            begin = np.maximum(0, np.floor(bounds.min(axis=0)).astype(int) - 1)
+            end = np.maximum(0, np.ceil(bounds.max(axis=0)).astype(int) + 1)
+            blocks = faces.reshape(rows - 1, cols - 1, 2, 3)
+            faces = blocks[begin[1]:end[1], begin[0]:end[0]].reshape(-1, 3)
+        a, b, c = self._vertices[faces].transpose(1, 0, 2)
         edge_ab, edge_ac = b - a, c - a
         cross = np.cross(direction, edge_ac)
         determinant = np.sum(edge_ab * cross, axis=1)
@@ -338,8 +368,6 @@ class TerrainView(GLViewWidget):
         distances = np.where(valid, distances, np.inf)
         distance = np.min(distances, initial=np.inf)
 
-        rows, cols = self._grid_shape
-        half_cols, half_rows = (cols - 1) / 2, (rows - 1) / 2
         if not np.isfinite(distance) and self._ocean.visible() and abs(direction[2]) > 1e-7:
             water_distance = (SEA_Z - origin[2]) / direction[2]
             water_x, water_y = origin[:2] + water_distance * direction[:2]
