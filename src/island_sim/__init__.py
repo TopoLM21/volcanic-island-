@@ -1,0 +1,1 @@
+"""Interactive volcanic island simulation."""

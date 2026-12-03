@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "volcanic-island"
+version = "0.1.0"
+description = "Interactive 3D volcanic island growth and erosion simulator"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.25,<3",
+    "PySide6-Essentials>=6.6,<7",
+    "pyqtgraph>=0.14,<0.15",
+    "PyOpenGL>=3.1.7,<4",
+]
+
+[project.scripts]
+volcanic-island = "island_sim.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+island_sim = ["style.qss"]
