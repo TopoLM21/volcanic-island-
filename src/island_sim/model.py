@@ -28,6 +28,16 @@ class Vent:
 
 
 @dataclass(frozen=True)
+class _Fissure:
+    # Positions along strike, with bilinear weights for the adjacent cells.
+    distance: np.ndarray
+    center_cells: np.ndarray
+    cells: np.ndarray
+    weights: np.ndarray
+    supply: float
+
+
+@dataclass(frozen=True)
 class _EffusionFootprint:
     patch: tuple[slice, slice]
     center: tuple[int, int]
@@ -38,12 +48,9 @@ class _EffusionFootprint:
     rim: tuple[np.ndarray, np.ndarray]
     rim_bias: np.ndarray
     overflow_lobes: np.ndarray
-    fissure: np.ndarray
+    branches: list[_Fissure]
     throat_heat: np.ndarray
-    pressure: float
     fracture: float
-    spur_patch: tuple[slice, slice]
-    spur: np.ndarray
 
 
 @dataclass
@@ -115,14 +122,20 @@ class IslandModel:
         spur_width = geology.uniform(245.0, 520.0)
         self._spur_azimuth = spur_angle + (pi if self._dominant_flank < 0 else 0)
         self._spur_reach = spur_length
-        spur = np.exp(-0.5 * (((spur_along - spur_length) / (0.8 * spur_length)) ** 2
-                             + (spur_across / spur_width) ** 2))
-        platform = np.maximum(platform, self._splay_strength * spur)
+        # The ridge bends along strike. Fault-block relief shifts its crest
+        # and varies its width instead of ending the shelf in a smooth oval.
+        bend = self._rift_bend * spur_along**2 / (550.0 + np.abs(spur_along))
+        crest = bend + 0.55 * spur_width * fine_noise
+        half_width = spur_width * (1 + 0.25 * broad_noise + 0.20 * fine_noise)
+        ridge_distance = (spur_across - crest) / half_width
+        spur = np.exp(-0.5 * (((spur_along - spur_length) / (0.8 * spur_length)) ** 2 + ridge_distance**2))
+        platform += (1 - platform) * self._splay_strength * spur
         spur_bank = 0.56 + 0.40 * self._splay_strength
-        bank = np.maximum(bank, spur_bank * spur)
+        bank += (1 - bank) * spur_bank * spur
         shelf -= 44.0 * (1 - platform)
         offshore_bank = self._splay_strength * spur * -np.expm1(-((spur_along / 750.0) ** 2))
-        shelf += offshore_bank * np.maximum(-16.0 - shelf, 0.0)
+        crest_height = -16.0 + 8.0 * broad_noise + 6.0 * fine_noise
+        shelf += offshore_bank * np.maximum(crest_height - shelf, 0.0)
         # A shallow, curved submarine trough routes lava toward one flank.
         trough = np.exp(-0.5 * (across / 260.0) ** 2)
         flank_depth = 8.0 + 6.0 * np.tanh(self._dominant_flank * along / 700.0)
@@ -140,7 +153,7 @@ class IslandModel:
         self.height = basin * (1 - bank) + shelf * bank
         self._initial_seabed = self.height.copy()
         self._tube_potential = (0.28 + 0.55 * self._splay_strength) * spur
-        self._tube_potential *= np.exp(-0.5 * (spur_across / (0.42 * spur_width)) ** 2)
+        self._tube_potential *= np.exp(-0.5 * (ridge_distance / 0.42) ** 2)
         self._tube_potential *= -np.expm1(-((np.maximum(spur_along - 180.0, 0.0) / 350.0) ** 2))
         # Surficial sediment is part of the elevation above, not extra fill.
         self._marine_sediment = 2.0 + 3.0 * np.exp(self.height / 125.0)
@@ -220,23 +233,45 @@ class IslandModel:
         across -= self._rift_bend * along**2 / (550.0 + np.abs(along))
         return along, across
 
-    def _spur_outlet(self, vent: Vent) -> tuple[tuple[slice, slice], np.ndarray]:
-        """Grid footprint of the distal outlet on a branch of the feeding fissure."""
-        spur_y, spur_x = sin(self._spur_azimuth), cos(self._spur_azimuth)
-        row = vent.row + self._spur_reach * spur_y / self.cell_size
-        col = vent.col + self._spur_reach * spur_x / self.cell_size
-        if not (0 <= row <= self.size - 1 and 0 <= col <= self.size - 1):
-            return np.s_[0:0, 0:0], np.empty((0, 0))
+    def _fissure(self, vent: Vent, length: float, angle: float, bend: float, supply: float) -> _Fissure:
+        """Sample a narrow, continuous fracture rooted at the vent, in metres."""
+        distance = np.linspace(0, length, 1 + ceil(2 * length / self.cell_size))
+        along = distance
+        across = bend * distance**2 / (550.0 + distance)
+        row = vent.row + (along * sin(angle) + across * cos(angle)) / self.cell_size
+        col = vent.col + (along * cos(angle) - across * sin(angle)) / self.cell_size
+        inside = (row >= 0) & (row <= self.size - 1) & (col >= 0) & (col <= self.size - 1)
+        exits = np.flatnonzero(~inside)
+        if exits.size:
+            end = exits[0]
+            distance, row, col = distance[:end], row[:end], col[:end]
+        r = np.minimum(row.astype(np.intp), self.size - 2)
+        c = np.minimum(col.astype(np.intp), self.size - 2)
+        dy, dx = row - r, col - c
+        base = r * self.size + c
+        cells = np.array([base, base + 1, base + self.size, base + self.size + 1])
+        weights = np.array([(1 - dx) * (1 - dy), dx * (1 - dy), (1 - dx) * dy, dx * dy])
+        centers = np.rint(row).astype(np.intp) * self.size + np.rint(col).astype(np.intp)
+        return _Fissure(distance, centers, cells, weights, supply)
 
-        reach = ceil(460.0 / self.cell_size)
-        row_start, row_end = max(0, int(row) - reach), min(self.size, int(row) + reach + 2)
-        col_start, col_end = max(0, int(col) - reach), min(self.size, int(col) + reach + 2)
-        y = (np.arange(row_start, row_end)[:, None] - row) * self.cell_size
-        x = (np.arange(col_start, col_end) - col) * self.cell_size
-        along, across = x * spur_x + y * spur_y, y * spur_x - x * spur_y
-        weights = np.exp(-0.5 * ((along / 130.0) ** 2 + (across / 66.0) ** 2))
-        weights[weights < 0.09 * weights.max()] = 0.0
-        return np.s_[row_start:row_end, col_start:col_end], weights / weights.sum()
+    def _feed_fissures(self, branches: list[_Fissure], volume_depth: float) -> None:
+        """Advance breakouts along connected lava, discharging most near the open tips."""
+        total_supply = sum(branch.supply for branch in branches)
+        for branch in branches:
+            cells = branch.center_cells
+            buildup = (
+                self.height.flat[cells] - self._initial_seabed.flat[cells]
+                - self._marine_displacement.flat[cells] + self.lava.flat[cells]
+            )
+            bare = np.flatnonzero(buildup < 1.5)
+            # The first thin or uncovered part stops the conduit. Lava enters
+            # its immediate front, and can then spread downhill by surface flow.
+            tip = branch.distance[bare[0]] if bare.size else branch.distance[-1]
+            active = branch.distance <= tip
+            weights = np.exp((branch.distance[active] - tip) / 115.0)
+            thickness = volume_depth * (branch.supply / total_supply) * weights / weights.sum()
+            destination = np.unravel_index(branch.cells[:, active], self.lava.shape)
+            np.add.at(self.lava, destination, branch.weights[:, active] * thickness)
 
     @staticmethod
     def _nonnegative(value: float, name: str) -> float:
@@ -318,8 +353,7 @@ class IslandModel:
         """Discretize this vent's mouth, possible overflow paths and rift outlets in metres."""
         principal = vent is self.vents[0]
         fissure_scale = 1.0 if principal else 0.54
-        fissure_extent = 1350.0 * fissure_scale
-        reach = ceil(fissure_extent / self.cell_size)
+        reach = ceil(320.0 / self.cell_size)
         row_start, row_end = max(0, vent.row - reach), min(self.size, vent.row + reach + 1)
         col_start, col_end = max(0, vent.col - reach), min(self.size, vent.col + reach + 1)
         patch = np.s_[row_start:row_end, col_start:col_end]
@@ -328,7 +362,13 @@ class IslandModel:
         y, x = rows[:, None] * self.cell_size, cols * self.cell_size
         radius = np.hypot(y, x)
         along, across = self._rift_coordinates(x, y)
-        mouth = np.exp(-0.5 * ((along / 100.0) ** 2 + (across / 58.0) ** 2)) * (radius <= 235)
+        # A subsidiary vent has a smaller opening. Both open along the local
+        # fracture; a high lip confines the active mouth on uneven ground.
+        aperture = 1.0 if principal else float(np.clip(sqrt(vent.intensity / 120.0), 0.45, 0.85))
+        lip = np.maximum(self.height[patch] - self.height[vent.row, vent.col], 0.0)
+        mouth = np.exp(-0.5 * ((along / (100 * aperture))**2 + (across / (58 * aperture))**2)
+                       - lip / 8.0)
+        mouth *= np.clip((235 - radius / aperture) / 55, 0, 1)
         apron = np.exp(-0.5 * ((radius - 155.0) / 71.0) ** 2) * (radius <= 320)
         throat = np.exp(-((radius / 92.0) ** 2))
         # Sample potential breaches around the rim. A low saddle or a
@@ -345,29 +385,25 @@ class IslandModel:
             distance_sq = (x - x[rim_col]) ** 2 + (y - y[rim_row, 0]) ** 2
             lobe = apron * np.exp(-0.5 * distance_sq / 62.0**2)
             lobes.append(lobe / lobe.sum())
-        flank = self._dominant_flank * along
-        rift_end = self._rift_reach * fissure_scale
-        counter_end = self._counter_reach * fissure_scale
-        main_branch = np.exp(-0.5 * ((flank - rift_end) / 235.0) ** 2)
-        other_branch = self._counter_strength * np.exp(-0.5 * ((flank + counter_end) / 190.0) ** 2)
-        fissure = (main_branch + other_branch) * np.exp(-0.5 * (across / 72.0) ** 2)
-        splay_offset = self._splay_offset * fissure_scale
-        breakout = ((flank - 0.62 * rift_end) / 220.0) ** 2 + ((across - splay_offset) / 110.0) ** 2
-        fissure += self._splay_strength * np.exp(-0.5 * breakout)
-        fissure *= radius <= fissure_extent
-        fissure[fissure < 0.14 * fissure.max()] = 0
+        direction = self.rift_azimuth + (pi if self._dominant_flank < 0 else 0)
+        bend = self._rift_bend * self._dominant_flank
+        branches = [
+            self._fissure(vent, self._rift_reach * fissure_scale, direction, bend, 1.0),
+            self._fissure(vent, self._counter_reach * fissure_scale, direction + pi, -bend, self._counter_strength),
+        ]
+        if principal:
+            spur_supply = 0.5 + self._splay_strength * self._spur_reach / self._rift_reach
+            branches.append(self._fissure(vent, self._spur_reach, self._spur_azimuth, -bend, spur_supply))
         thickness = intensity * 3600.0 * step_hours / self.cell_size**2
         resolution = min(1.0, (320.0 / self.cell_size) ** 2)
         heat = 0.92 * resolution * intensity / (intensity + 22.0)
         center = (vent.row - row_start, vent.col - col_start)
         near_vent = radius <= float(np.clip(self.cell_size, 170.0, 320.0))
-        spur_patch, spur = self._spur_outlet(vent) if principal else (np.s_[0:0, 0:0], np.empty((0, 0)))
         pressure = intensity / (intensity + 75.0)
         fracture = float(np.clip((pressure - 0.47) / 0.37, 0, 1))
         return _EffusionFootprint(
             patch, center, near_vent, thickness, mouth / mouth.sum(), apron / apron.sum(),
-            rim, rim_bias, np.asarray(lobes), fissure / fissure.sum(), heat * throat,
-            pressure, fracture, spur_patch, spur,
+            rim, rim_bias, np.asarray(lobes), branches, heat * throat, fracture,
         )
 
     def _advance_lava(self, hours: float, sources: Sequence[tuple[Vent, float]]) -> None:
@@ -418,19 +454,10 @@ class IslandModel:
                 vent_supply = (1 - spill) * footprint.mouth + spill * overflow_lobe
                 # Weak pulses feed the local vent. Opening distant fractures
                 # needs a stronger supply from the reservoir.
-                fissure_share = footprint.fracture * (0.06 + 0.49 * emerged * developed)
-                # Some mature episodes drive magma into a distal rift branch.
-                # Its supply comes out of the same vent discharge.
-                distal_share = 0.0
-                if footprint.spur.size:
-                    connected = np.clip((maximum_buildup - 34.0) / 35.0, 0, 1)
-                    distal_share = emerged * connected * footprint.pressure * footprint.fracture * (
-                        0.15 + 0.58 * self._splay_strength
-                    )
-                    self.lava[footprint.spur_patch] += footprint.thickness * distal_share * footprint.spur
-                self.lava[patch] += footprint.thickness * (1 - distal_share) * (
-                    (1 - fissure_share) * vent_supply + fissure_share * footprint.fissure
-                )
+                fissure_share = footprint.fracture * (0.06 + 0.60 * emerged * developed)
+                self.lava[patch] += footprint.thickness * (1 - fissure_share) * vent_supply
+                if fissure_share:
+                    self._feed_fissures(footprint.branches, footprint.thickness * fissure_share)
                 np.maximum(vent_heat[patch], pond * footprint.throat_heat, out=vent_heat[patch])
             self._move_lava(step_hours, window)
             self._cool_lava(step_hours, vent_heat, window)
@@ -440,8 +467,8 @@ class IslandModel:
         for footprint in footprints:
             active[footprint.patch] |= footprint.apron > 0
             if footprint.fracture:
-                active[footprint.patch] |= footprint.fissure > 0
-                active[footprint.spur_patch] |= footprint.spur > 0
+                for branch in footprint.branches:
+                    active.flat[branch.cells] = True
         bounds = []
         for axis in (1, 0):
             indices = np.flatnonzero(np.any(active, axis=axis))

@@ -9,7 +9,7 @@ from threading import Event
 
 import numpy as np
 from PySide6.QtCore import QLocale, QSignalBlocker, Qt, QTimer
-from PySide6.QtGui import QColor, QKeySequence, QPalette, QShortcut
+from PySide6.QtGui import QColor, QKeySequence, QPalette, QShortcut, QVector3D
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -30,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from .model import DEFAULT_CELL_SIZE, GRID_CELL_SIZES, IslandModel
+from .persistence import CameraState, ViewState, load_game, save_game
 from .view import TerrainView
 from .volcano import EruptionCycle
 
@@ -43,6 +45,14 @@ class _PendingStep:
     cancel: Event
     operation: Callable
     args: tuple
+
+
+@dataclass
+class _FileJob:
+    future: Future
+    path: Path
+    loading: bool
+    scenario_id: int
 
 
 def _run_step(cycle, cancel, operation, args):
@@ -68,6 +78,20 @@ class IslandWindow(QMainWindow):
         self._pending: _PendingStep | None = None
         self._completion = QTimer(self, interval=20)
         self._completion.timeout.connect(self._publish_step)
+        self._file_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="island-file")
+        self._file_job: _FileJob | None = None
+        self._file_timer = QTimer(self, interval=50)
+        self._file_timer.timeout.connect(self._finish_file)
+        self._scenario_id = 0
+        self._save_path: Path | None = None
+        self._file_directory = Path.home()
+        file_menu = self.menuBar().addMenu("&Файл")
+        self.load_action = file_menu.addAction("Загрузить…", self._choose_load)
+        self.load_action.setShortcut(QKeySequence.StandardKey.Open)
+        self.save_action = file_menu.addAction("Сохранить", self._save)
+        self.save_action.setShortcut(QKeySequence.StandardKey.Save)
+        self.save_as_action = file_menu.addAction("Сохранить как…", self._choose_save_as)
+        self.save_as_action.setShortcut(QKeySequence.StandardKey.SaveAs)
         self.view = TerrainView()
         self.view.cell_selected.connect(self._place_vent)
         self.timer = QTimer(self, interval=125)
@@ -118,6 +142,7 @@ class IslandWindow(QMainWindow):
 
     def _choose_scenario(self) -> None:
         running = self.timer.isActive()
+        scenario_id = self._scenario_id
         self.timer.stop()
         dialog = QDialog(self)
         dialog.setWindowTitle("Новый остров")
@@ -127,7 +152,7 @@ class IslandWindow(QMainWindow):
         seed = QSpinBox()
         seed.setAccessibleName("Номер сценария")
         seed.setRange(0, MAX_SEED)
-        seed.setValue(self.seed)
+        seed.setValue(min(self.seed, MAX_SEED))
         seed_row.addWidget(seed, 1)
         shuffle = QPushButton("Случайный номер")
 
@@ -141,7 +166,8 @@ class IslandWindow(QMainWindow):
         spacing = QComboBox()
         for metres in GRID_CELL_SIZES:
             spacing.addItem(f"{metres} м", metres)
-        spacing.setCurrentIndex(spacing.findData(int(self.model.cell_size)))
+        current_spacing = self.model.cell_size if self.model.cell_size in GRID_CELL_SIZES else DEFAULT_CELL_SIZE
+        spacing.setCurrentIndex(spacing.findData(int(current_spacing)))
         spacing.setAccessibleName("Шаг сетки")
         form.addRow("Шаг сетки", spacing)
         layout.addLayout(form)
@@ -157,28 +183,123 @@ class IslandWindow(QMainWindow):
         chosen_seed, chosen_spacing = seed.value(), spacing.currentData()
         dialog.deleteLater()
         if not accepted:
-            if running:
+            if running and scenario_id == self._scenario_id:
                 self.timer.start()
             self._update_playback()
             return
 
+        settings = ViewState(water_visible=self.ocean_visible.isChecked(),
+                             height_exaggerated=self.exaggerate_height.isChecked())
+        model = IslandModel.from_cell_size(chosen_spacing, seed=chosen_seed)
+        self._replace_simulation(EruptionCycle(model), settings, None)
+
+    def _replace_simulation(self, cycle: EruptionCycle, settings: ViewState, path: Path | None) -> None:
+        self.timer.stop()
         self._cancel_step()
-        self._load_scenario(chosen_seed, chosen_spacing)
+        self._scenario_id += 1
+        self._save_path = path
+        self.cycle, self.model, self.seed = cycle, cycle.model, cycle.model.seed
         self.scenario_button.setText(self._scenario_caption())
-        self.run_button.setText("Старт")
-        self.step_button.setEnabled(True)
-        self.eruption_hours.setValue(6)
-        self.eruption_minutes.setValue(0)
-        self.repose_days.setValue(90)
-        self.erosion_years.setValue(500)
+        self._update_playback()
+        hours, minutes = divmod(settings.eruption_minutes, 60)
+        self.eruption_hours.setValue(hours)
+        self.eruption_minutes.setValue(minutes)
+        self.repose_days.setValue(settings.repose_days)
+        self.erosion_years.setValue(settings.erosion_years)
+        self.ocean_visible.setChecked(settings.water_visible)
+        with QSignalBlocker(self.exaggerate_height):
+            self.exaggerate_height.setChecked(settings.height_exaggerated)
         with QSignalBlocker(self.vent_choice):
             self.vent_choice.clear()
             self.vent_choice.addItem("Основной источник")
-        self.modes.button(0).setChecked(True)
-        self._change_mode(0)
-        self._select_vent(0)
+            self._sync_vents()
+            self.vent_choice.setCurrentIndex(settings.selected_vent)
+        mode_id = 0 if settings.mode == "volcanism" else 1
+        self.modes.button(mode_id).setChecked(True)
+        self._change_mode(mode_id)
+        self._select_vent(settings.selected_vent)
         self._render(terrain_changed=True)
-        self.view.reset_camera()
+        camera = settings.camera
+        if camera is None:
+            self.view.reset_camera()
+        else:
+            self.view.opts["fov"] = camera.fov
+            self.view.setCameraPosition(pos=QVector3D(*camera.center), distance=camera.distance,
+                                        elevation=camera.elevation, azimuth=camera.azimuth)
+
+    def _view_state(self) -> ViewState:
+        view = self.view.opts
+        center = view["center"]
+        camera = CameraState(center=(center.x(), center.y(), center.z()), distance=view["distance"],
+                             elevation=view["elevation"], azimuth=view["azimuth"], fov=view["fov"])
+        return ViewState(mode="volcanism" if self.volcanism else "erosion",
+                         eruption_minutes=self.eruption_hours.value() * 60 + self.eruption_minutes.value(),
+                         repose_days=self.repose_days.value(), erosion_years=self.erosion_years.value(),
+                         selected_vent=self.vent_choice.currentIndex(), water_visible=self.ocean_visible.isChecked(),
+                         height_exaggerated=self.exaggerate_height.isChecked(), camera=camera)
+
+    def _save(self) -> None:
+        if self._save_path is None:
+            self._choose_save_as()
+        else:
+            self._save_to(self._save_path)
+
+    def _choose_save_as(self) -> None:
+        # Capture the frame at the command, even if playback continues inside the file chooser.
+        snapshot = self._snapshot(), self._view_state()
+        suggested = self._save_path or self._file_directory / f"Остров-{self.seed}.island"
+        dialog = QFileDialog(self, "Сохранить остров", str(suggested), "Сохранения островов (*.island)")
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        dialog.setDefaultSuffix("island")
+        if dialog.exec():
+            self._save_to(Path(dialog.selectedFiles()[0]), snapshot)
+        dialog.deleteLater()
+
+    def _choose_load(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Загрузить остров", str(self._file_directory), "Сохранения островов (*.island);;Все файлы (*)"
+        )
+        if path:
+            self._load_from(Path(path))
+
+    def _save_to(self, path: Path, snapshot=None) -> None:
+        cycle, settings = snapshot if snapshot is not None else (self._snapshot(), self._view_state())
+        self._start_file(path, self._file_worker.submit(save_game, path, cycle, settings), loading=False)
+
+    def _load_from(self, path: Path) -> None:
+        self._start_file(path, self._file_worker.submit(load_game, path), loading=True)
+
+    def _start_file(self, path: Path, future: Future, *, loading: bool) -> None:
+        self._file_job = _FileJob(future, path, loading, self._scenario_id)
+        self._file_directory = path.parent
+        for action in (self.load_action, self.save_action, self.save_as_action):
+            action.setEnabled(False)
+        self.hint.setText("Загрузка острова…" if loading else "Сохранение острова…")
+        self._file_timer.start()
+
+    def _finish_file(self) -> None:
+        job = self._file_job
+        if job is None or not job.future.done():
+            return
+        self._file_timer.stop()
+        self._file_job = None
+        for action in (self.load_action, self.save_action, self.save_as_action):
+            action.setEnabled(True)
+        current_scenario = job.scenario_id == self._scenario_id
+        if job.loading and not current_scenario:
+            return  # A newer scenario selected while this file was in flight takes precedence.
+        try:
+            result = job.future.result()
+        except Exception as exc:
+            action = "загрузить" if job.loading else "сохранить"
+            self.hint.setText(f"Не удалось {action} остров. {exc}")
+            return
+        if job.loading:
+            self._replace_simulation(*result, job.path)
+        elif current_scenario:
+            self._save_path = job.path
+        action = "Загружен" if job.loading else "Сохранён"
+        self.hint.setText(f"{action} файл {job.path.name}")
 
     @staticmethod
     def _add_metric(parent: QHBoxLayout, caption: str) -> QLabel:
@@ -404,13 +525,18 @@ class IslandWindow(QMainWindow):
     def _calculate(self, operation, *args) -> None:
         # Keep the published frame available for picking, camera and controls.
         # The worker takes ownership of its own terrain before writing to it.
-        arrays = {id(a): a for a in vars(self.model).values() if isinstance(a, np.ndarray)}
-        snapshot = deepcopy(self.cycle, arrays)
+        snapshot = self._snapshot()
         cancel = Event()
         future = self._worker.submit(_run_step, snapshot, cancel, operation, args)
         self._pending = _PendingStep(future, cancel, operation, args)
         self._completion.start()
         self._update_playback()
+
+    def _snapshot(self) -> EruptionCycle:
+        # Completed arrays stay read-only. Vents, clock and random generators
+        # get private copies for saving or advancing from the published frame.
+        arrays = {id(a): a for a in vars(self.model).values() if isinstance(a, np.ndarray)}
+        return deepcopy(self.cycle, arrays)
 
     def _cancel_step(self) -> None:
         if self._pending is not None:
@@ -451,6 +577,8 @@ class IslandWindow(QMainWindow):
         self.timer.stop()
         self._cancel_step()
         self._worker.shutdown(wait=False, cancel_futures=True)
+        self._file_timer.stop()
+        self._file_worker.shutdown(wait=False)
 
     def closeEvent(self, event) -> None:
         self._stop_worker()

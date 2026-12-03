@@ -59,6 +59,7 @@ class EruptionControlTests(unittest.TestCase):
 
         def pause_from_event_loop():
             if started.is_set():
+                pulse.stop()
                 self.assertIsNone(QApplication.activeModalWidget())
                 window.run_button.click()
                 paused.set()

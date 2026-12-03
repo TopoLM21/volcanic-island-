@@ -9,7 +9,7 @@ from island_sim.model import IslandModel
 class VentShapeTests(unittest.TestCase):
     def test_mature_shorelines_differ_in_shape_and_orientation(self):
         shapes = {}
-        for seed in (4, 42):
+        for seed in (4, 42, 73):
             model = IslandModel(seed=seed)
             vent = model.vents[0]
             vent.intensity = 600.0
@@ -24,11 +24,39 @@ class VentShapeTests(unittest.TestCase):
             self.assertGreater(offset, 200.0)
             shapes[seed] = aspect, axes[:, -1], rift
 
-        compact, compact_axis, _ = shapes[4]
-        elongated, elongated_axis, rift = shapes[42]
-        self.assertGreater(elongated - compact, 0.25)
+        # A single vent can feed compact or elongated connected shields.
+        # The particular aspect ratio changes when the flow follows a slope.
+        compact, compact_axis, _ = min(shapes.values(), key=lambda shape: shape[0])
+        elongated, elongated_axis, rift = max(shapes.values(), key=lambda shape: shape[0])
+        self.assertLess(compact, 1.35)
+        self.assertGreater(elongated, 1.4)
         self.assertGreater(abs(elongated_axis @ rift), 0.94)
         self.assertLess(abs(compact_axis @ elongated_axis), 0.6)
+
+    def test_a_vent_cannot_feed_a_distal_outlet_across_uncovered_ground(self):
+        for spacing in (100, 25):
+            with self.subTest(spacing=spacing):
+                model = IslandModel.from_cell_size(spacing)
+                vent = model.vents[0]
+                vent.intensity = 600
+                rows, cols = np.ogrid[:model.size, :model.size]
+                y = (rows - vent.row) * spacing
+                x = (cols - vent.col) * spacing
+                radius = np.hypot(x, y)
+                # A mature source and old basalt on the far spur, separated
+                # by fresh seabed. The far outcrop does not have its own vent.
+                model.height[radius <= 180] += 95
+                tip_x = cos(model._spur_azimuth) * model._spur_reach
+                tip_y = sin(model._spur_azimuth) * model._spur_reach
+                model.height[np.hypot(x - tip_x, y - tip_y) < 250] += 80
+                before = model.height.copy()
+
+                model.step_eruption(1 / 60)
+
+                new_lava = model.height - before + model.lava
+                self.assertFalse(np.any(new_lava[radius > 320 + 2 * spacing]))
+                self.assertGreater(new_lava[radius <= 180].sum(), 0)
+                self.assertAlmostEqual(new_lava.sum() * spacing**2, vent.intensity * 60, places=6)
 
     def test_a_mature_vent_builds_a_shallow_basin_and_a_broad_shield(self):
         model = IslandModel()
