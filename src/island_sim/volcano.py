@@ -1,7 +1,7 @@
 """Seeded eruption episodes above the terrain and lava integrator."""
 
 from dataclasses import dataclass
-from math import ceil, cos, exp, hypot, inf, isfinite, log, pi, sin
+from math import ceil, cos, exp, hypot, inf, isfinite, log, radians, sin
 from random import Random
 from typing import Literal
 
@@ -33,10 +33,10 @@ class EruptionCycle:
     Nominal vent settings remain editable throughout the cycle.
     """
 
-    def __init__(self, model: IslandModel, *, seed: int = 42) -> None:
+    def __init__(self, model: IslandModel, *, seed: int | None = None) -> None:
         self.model = model
-        self._random = Random(seed)
-        self._rift_azimuth = self._random.uniform(0, pi)
+        self._random = Random(model.seed if seed is None else seed)
+        self._rift_azimuth = model.rift_azimuth + radians(self._random.uniform(-8.0, 8.0))
         self._hours = model.years * HOURS_PER_YEAR
         self.phase: Literal["repose", "eruption"] = "repose"
         self._phase_start = self._hours

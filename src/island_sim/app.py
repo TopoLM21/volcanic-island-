@@ -1,7 +1,9 @@
+import argparse
 from pathlib import Path
+from secrets import randbelow
 
 import numpy as np
-from PySide6.QtCore import QLocale, Qt, QTimer
+from PySide6.QtCore import QLocale, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QColor, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -10,6 +12,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QPushButton,
@@ -24,11 +27,13 @@ from .view import TerrainView
 from .volcano import EruptionCycle
 
 
+MAX_SEED = 2**31 - 1  # Largest seed accepted by Qt's integer input.
+
+
 class IslandWindow(QMainWindow):
-    def __init__(self) -> None:
+    def __init__(self, seed: int | None = None) -> None:
         super().__init__()
-        self.model = IslandModel()
-        self.cycle = EruptionCycle(self.model)
+        self._load_scenario(randbelow(1_000_000) if seed is None else seed)
         self.volcanism = True
         self.locale = QLocale("ru_RU")
         self.placing: str | None = None
@@ -60,12 +65,61 @@ class IslandWindow(QMainWindow):
 
     def _build_header(self) -> QHBoxLayout:
         header = QHBoxLayout()
-        header.addWidget(QLabel("Вулканический остров", objectName="title"))
+        title = QVBoxLayout()
+        title.setSpacing(0)
+        title.addWidget(QLabel("Вулканический остров", objectName="title"))
+        self.scenario_button = QPushButton(f"Сценарий {self.seed}…", objectName="scenario")
+        self.scenario_button.setToolTip("Создать новый остров или повторить сценарий по номеру")
+        self.scenario_button.clicked.connect(self._choose_scenario)
+        title.addWidget(self.scenario_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        header.addLayout(title)
         header.addStretch()
         self.age_value = self._add_metric(header, "Прошло времени")
         self.area_value = self._add_metric(header, "Площадь суши")
         self.height_value = self._add_metric(header, "Высшая точка")
         return header
+
+    def _load_scenario(self, seed: int) -> None:
+        model = IslandModel(seed=seed)
+        cycle = EruptionCycle(model)
+        self.seed, self.model, self.cycle = seed, model, cycle
+
+    def _choose_scenario(self) -> None:
+        running = self.timer.isActive()
+        self.timer.stop()
+        suggested = randbelow(1_000_000)
+        if suggested == self.seed:
+            suggested = (suggested + 1) % 1_000_000
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle("Новый остров")
+        dialog.setLabelText(f"Текущий сценарий {self.seed}. Новый расчёт начнётся с нуля.\nНомер сценария")
+        dialog.setInputMode(QInputDialog.InputMode.IntInput)
+        dialog.setIntRange(0, MAX_SEED)
+        dialog.setIntValue(suggested)
+        dialog.setOkButtonText("Создать остров")
+        dialog.setCancelButtonText("Отмена")
+        accepted = dialog.exec()
+        chosen_seed = dialog.intValue()
+        dialog.deleteLater()
+        if not accepted:
+            if running:
+                self.timer.start()
+            return
+
+        self._load_scenario(chosen_seed)
+        self.scenario_button.setText(f"Сценарий {self.seed}…")
+        self.run_button.setText("Старт")
+        self.step_button.setEnabled(True)
+        self.eruption_hours.setValue(6)
+        self.repose_days.setValue(90)
+        self.erosion_years.setValue(500)
+        with QSignalBlocker(self.vent_choice):
+            self.vent_choice.clear()
+            self.vent_choice.addItem("Основной источник")
+        self.modes.button(0).setChecked(True)
+        self._change_mode(0)
+        self._select_vent(0)
+        self.view.reset_camera()
 
     @staticmethod
     def _add_metric(parent: QHBoxLayout, caption: str) -> QLabel:
@@ -392,6 +446,11 @@ class IslandWindow(QMainWindow):
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Симулятор вулканического острова")
+    parser.add_argument("--seed", type=int, metavar="N", help="номер сценария для повторного запуска")
+    args = parser.parse_args()
+    if args.seed is not None and not 0 <= args.seed <= MAX_SEED:
+        parser.error(f"номер сценария должен быть от 0 до {MAX_SEED}")
     QLocale.setDefault(QLocale("ru_RU"))
     app = QApplication([])
     app.setApplicationName("Вулканический остров")
@@ -402,6 +461,6 @@ def main() -> int:
     palette.setColor(QPalette.ColorRole.Highlight, QColor("#4f655f"))
     app.setPalette(palette)
     app.setStyleSheet(Path(__file__).with_name("style.qss").read_text(encoding="utf-8"))
-    window = IslandWindow()
+    window = IslandWindow(seed=args.seed)
     window.show()
     return app.exec()

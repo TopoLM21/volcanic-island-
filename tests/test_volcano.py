@@ -166,8 +166,8 @@ class EruptionCycleTests(unittest.TestCase):
         self.assertEqual(cycle.event_log[-1].hours, started)
 
     def test_empty_repose_lengths_vary_and_the_seed_reproduces_events(self):
-        left = EruptionCycle(IslandModel(size=51))
-        right = EruptionCycle(IslandModel(size=51))
+        left = EruptionCycle(IslandModel(size=51, seed=17))
+        right = EruptionCycle(IslandModel(size=51, seed=17), seed=17)
         gap_hours = []
         for _ in range(3):
             gap_hours.append(left.hours_to_next_phase)

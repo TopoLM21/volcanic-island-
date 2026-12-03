@@ -1,4 +1,5 @@
 import unittest
+from math import cos, sin
 
 import numpy as np
 
@@ -6,6 +7,29 @@ from island_sim.model import IslandModel
 
 
 class VentShapeTests(unittest.TestCase):
+    def test_mature_shorelines_differ_in_shape_and_orientation(self):
+        shapes = {}
+        for seed in (4, 42):
+            model = IslandModel(seed=seed)
+            vent = model.vents[0]
+            vent.intensity = 600.0
+
+            model.step_eruption(hours=480.0)
+
+            land = np.argwhere(model.height > 0)
+            variances, axes = np.linalg.eigh(np.cov(land.T))
+            aspect = np.sqrt(variances[-1] / variances[0])
+            rift = np.array([sin(model.rift_azimuth), cos(model.rift_azimuth)])
+            offset = np.linalg.norm(land.mean(axis=0) - (vent.row, vent.col)) * model.cell_size
+            self.assertGreater(offset, 200.0)
+            shapes[seed] = aspect, axes[:, -1], rift
+
+        compact, compact_axis, _ = shapes[4]
+        elongated, elongated_axis, rift = shapes[42]
+        self.assertGreater(elongated - compact, 0.25)
+        self.assertGreater(abs(elongated_axis @ rift), 0.94)
+        self.assertLess(abs(compact_axis @ elongated_axis), 0.6)
+
     def test_a_mature_vent_builds_a_shallow_basin_and_a_broad_shield(self):
         model = IslandModel()
         vent = model.vents[0]

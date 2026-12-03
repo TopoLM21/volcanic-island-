@@ -106,6 +106,19 @@ class SeafloorTests(unittest.TestCase):
         self.assertEqual(island.height[7, 10], 6.0)
         np.testing.assert_array_equal(island.height[8:13, 8:13], lake_before)
 
+    def test_windward_coast_retreats_faster_than_opposite_coast(self):
+        island = IslandModel(size=21)
+        island._wind_x, island._wind_y = 1.0, 0.0
+        island.height.fill(-20.0)
+        island.height[6:15, 6:15] = 8.0
+
+        island._abrade_coast(millennia=0.5)
+
+        west_loss = 8.0 - island.height[10, 6]
+        east_loss = 8.0 - island.height[10, 14]
+        self.assertGreater(east_loss, 0)
+        self.assertGreater(west_loss, 2 * east_loss)
+
     def test_long_steps_respect_the_initial_sediment_inventory(self):
         island = IslandModel(size=51)
         initial_height = island.height.copy()

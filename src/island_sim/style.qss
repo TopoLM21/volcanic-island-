@@ -53,6 +53,12 @@ QPushButton#primary {
 
 QPushButton#primary:hover { background-color: #f8c28b; }
 QPushButton#primary:focus { border-color: #fff3df; }
+QPushButton#scenario {
+    min-height: 19px;
+    padding: 0 5px;
+    color: #c6d3d0;
+    font-size: 12px;
+}
 QPushButton:disabled { color: #859496; background-color: #1b272c; }
 QComboBox QAbstractItemView {
     background-color: #243137;
