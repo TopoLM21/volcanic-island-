@@ -21,12 +21,15 @@ from PySide6.QtWidgets import (
 
 from .model import IslandModel
 from .view import TerrainView
+from .volcano import EruptionCycle
 
 
 class IslandWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.model = IslandModel()
+        self.cycle = EruptionCycle(self.model)
+        self.volcanism = True
         self.locale = QLocale("ru_RU")
         self.placing: str | None = None
         self.setWindowTitle("Вулканический остров")
@@ -52,8 +55,8 @@ class IslandWindow(QMainWindow):
 
         self.cancel_placement = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         self.cancel_placement.activated.connect(lambda: self._set_placement(None))
+        self._set_placement(None)
         self._select_vent(0)
-        self._change_mode(0)
 
     def _build_header(self) -> QHBoxLayout:
         header = QHBoxLayout()
@@ -81,12 +84,12 @@ class IslandWindow(QMainWindow):
         sidebar.setFixedWidth(246)
         layout = QVBoxLayout(sidebar)
         layout.setContentsMargins(15, 16, 15, 16)
-        layout.setSpacing(9)
+        layout.setSpacing(5)
         layout.addWidget(QLabel("Режим", objectName="section"))
 
         mode_row = QHBoxLayout()
         self.modes = QButtonGroup(self)
-        for index, name in enumerate(("Извержение", "Эрозия")):
+        for index, name in enumerate(("Вулканизм", "Эрозия")):
             mode = QPushButton(name, checkable=True, checked=index == 0)
             self.modes.addButton(mode, index)
             mode_row.addWidget(mode)
@@ -94,8 +97,10 @@ class IslandWindow(QMainWindow):
         layout.addLayout(mode_row)
 
         self.step_size = QStackedWidget()
-        self.eruption_hours = self._add_step_control("Длительность шага, ч", 1, 48, 6, 1)
-        self.erosion_years = self._add_step_control("Длительность шага, лет", 100, 10_000, 500, 100)
+        self.eruption_hours = self._add_step_control("Шаг извержения, ч", 1, 48, 6, 1)
+        self.repose_days = self._add_step_control("Шаг покоя, суток", 1, 3650, 90, 1)
+        self.erosion_years = self._add_step_control("Шаг эрозии, лет", 100, 10_000, 500, 100)
+        self.step_size.setFixedHeight(self.step_size.sizeHint().height())
         layout.addWidget(self.step_size)
 
         time_row = QHBoxLayout()
@@ -121,11 +126,13 @@ class IslandWindow(QMainWindow):
         self.rate.setGroupSeparatorShown(True)
         self.rate.setKeyboardTracking(False)
         self.rate.valueChanged.connect(self._set_vent_rate)
-        rate_label = QLabel("Расход лавы, м³/с", objectName="muted")
+        rate_label = QLabel("Пиковый расход, м³/с", objectName="muted")
         rate_label.setBuddy(self.rate)
         self.rate.setAccessibleName(rate_label.text())
         layout.addWidget(rate_label)
         layout.addWidget(self.rate)
+        self.flow_label = QLabel(objectName="muted")
+        layout.addWidget(self.flow_label)
 
         self.vent_active = QCheckBox("Источник включён")
         self.vent_active.toggled.connect(self._set_vent_active)
@@ -139,7 +146,7 @@ class IslandWindow(QMainWindow):
         layout.addStretch()
 
         self.hint = QLabel(objectName="hint", wordWrap=True)
-        self.hint.setMinimumHeight(64)
+        self.hint.setMinimumHeight(36)
         self.hint.setAlignment(Qt.AlignmentFlag.AlignBottom)
         layout.addWidget(self.hint)
         return sidebar
@@ -167,7 +174,27 @@ class IslandWindow(QMainWindow):
         layout = QVBoxLayout(viewport)
         layout.setContentsMargins(1, 1, 1, 9)
         layout.setSpacing(8)
+        phase_row = QHBoxLayout()
+        phase_row.setContentsMargins(14, 9, 10, 0)
+        self.phase_label = QLabel(objectName="section")
+        self.phase_clock = QLabel(objectName="muted", wordWrap=True)
+        phase_row.addWidget(self.phase_label)
+        phase_row.addWidget(self.phase_clock)
+        phase_row.addStretch()
+        self.skip_phase = QPushButton()
+        self.skip_phase.clicked.connect(self._advance_to_boundary)
+        phase_row.addWidget(self.skip_phase)
+        layout.addLayout(phase_row)
         layout.addWidget(self.view, 1)
+        scene_tools = QHBoxLayout()
+        scene_tools.setContentsMargins(14, 0, 10, 0)
+        self.land_event = QLabel(objectName="muted", wordWrap=True)
+        scene_tools.addWidget(self.land_event, 1)
+        self.ocean_visible = QCheckBox("Поверхность воды", checked=True)
+        self.ocean_visible.setToolTip("Скрыть или показать воду над рельефом дна")
+        self.ocean_visible.toggled.connect(self.view.set_ocean_visible)
+        scene_tools.addWidget(self.ocean_visible)
+        layout.addLayout(scene_tools)
         footer = QHBoxLayout()
         footer.setContentsMargins(14, 0, 10, 0)
         footer.setSpacing(8)
@@ -184,7 +211,11 @@ class IslandWindow(QMainWindow):
             footer.addWidget(QLabel(caption, objectName="muted"))
             footer.addSpacing(4)
         footer.addStretch()
-        camera = QPushButton("Камера")
+        focus = QPushButton("К жерлу")
+        focus.setToolTip("Приблизить выбранный источник")
+        focus.clicked.connect(self._focus_vent)
+        footer.addWidget(focus)
+        camera = QPushButton("Общий вид")
         camera.setToolTip("Вернуть исходный ракурс")
         camera.clicked.connect(self.view.reset_camera)
         footer.addWidget(camera)
@@ -192,11 +223,15 @@ class IslandWindow(QMainWindow):
         return viewport
 
     def _change_mode(self, index: int) -> None:
-        self.erupting = index == 0
-        self.step_size.setCurrentIndex(index)
-        self.add_button.setEnabled(self.erupting)
-        self.move_button.setEnabled(self.erupting)
+        self.volcanism = index == 0
+        self.add_button.setEnabled(self.volcanism)
+        self.move_button.setEnabled(self.volcanism)
         self._set_placement(None)
+        self._render()
+
+    def _focus_vent(self) -> None:
+        vent = self.model.vents[self.vent_choice.currentIndex()]
+        self.view.focus_cell(vent.row, vent.col)
 
     def _toggle_running(self) -> None:
         if self.timer.isActive():
@@ -208,10 +243,18 @@ class IslandWindow(QMainWindow):
         self.step_button.setEnabled(not self.timer.isActive())
 
     def _advance(self) -> None:
-        if self.erupting:
-            self.model.step_eruption(hours=self.eruption_hours.value())
+        if self.volcanism:
+            if self.cycle.phase == "eruption":
+                hours = self.eruption_hours.value()
+            else:
+                hours = self.repose_days.value() * 24
+            self.cycle.advance(min(hours, self.cycle.hours_to_next_phase))
         else:
-            self.model.step_erosion(years=self.erosion_years.value())
+            self.cycle.advance_erosion(self.erosion_years.value())
+        self._render()
+
+    def _advance_to_boundary(self) -> None:
+        self.cycle.advance_to_next_phase()
         self._render()
 
     def _select_vent(self, index: int) -> None:
@@ -226,9 +269,11 @@ class IslandWindow(QMainWindow):
 
     def _set_vent_rate(self, rate: int) -> None:
         self.model.vents[self.vent_choice.currentIndex()].intensity = rate
+        self._render()
 
     def _set_vent_active(self, active: bool) -> None:
         self.model.vents[self.vent_choice.currentIndex()].active = active
+        self._render()
 
     def _set_placement(self, action: str | None) -> None:
         self.placing = action
@@ -258,16 +303,61 @@ class IslandWindow(QMainWindow):
         if self.placing == "add":
             self.model.add_vent(row, col)
             index = len(self.model.vents) - 1
-            self.vent_choice.addItem(f"Источник {index + 1}")
+            self._sync_vents()
             self.vent_choice.setCurrentIndex(index)
         else:
             self.model.move_vent(self.model.vents[selected], row, col)
         self._set_placement(None)
         self._render()
 
+    def _sync_vents(self) -> None:
+        for index in range(self.vent_choice.count(), len(self.model.vents)):
+            vent = self.model.vents[index]
+            name = "Боковое жерло" if self.cycle.is_automatic(vent) else "Источник"
+            self.vent_choice.addItem(f"{name} {index + 1}")
+
+    def _time_text(self, hours: float) -> str:
+        if hours < 48:
+            value, unit = hours, "ч"
+        elif hours < 365.25 * 24:
+            value, unit = hours / 24, "сут."
+        else:
+            value, unit = hours / (365.25 * 24), "г."
+        precision = int(value < 100 and abs(round(value) - value) > 0.05)
+        return f"{self.locale.toString(value, 'f', precision)} {unit}"
+
+    def _show_activity(self) -> None:
+        cycle = self.cycle
+        self.skip_phase.setVisible(self.volcanism)
+        if self.volcanism:
+            active = cycle.phase == "eruption"
+            if active:
+                label = f"Извержение № {cycle.episode}"
+            elif cycle.episode:
+                label = "Вулканический покой"
+            else:
+                label = "До первого извержения"
+            self.phase_label.setText(label)
+            clock = (
+                f"Идёт {self._time_text(cycle.phase_hours)}" if active
+                else f"Осталось {self._time_text(cycle.hours_to_next_phase)}"
+            )
+            self.phase_clock.setText(f"{clock}  ·  Давление {cycle.pressure:.0%}")
+            self.phase_clock.setToolTip("Давление в магматической камере относительно порога извержения")
+            self.skip_phase.setText("К концу извержения" if active else "К началу извержения")
+            self.step_size.setCurrentIndex(0 if active else 1)
+        else:
+            self.phase_label.setText("Геологическая эрозия")
+            self.phase_clock.setText("Извержения приостановлены")
+            self.phase_clock.setToolTip("")
+            self.step_size.setCurrentIndex(2)
+        rates = cycle.effective_flows
+        flow = rates[self.vent_choice.currentIndex()] if self.volcanism else 0.0
+        self.flow_label.setText(f"Текущий расход   {self.locale.toString(float(flow), 'f', 1)} м³/с")
+
     def _render(self) -> None:
         model = self.model
-        surface = model.height + model.lava
+        self._sync_vents()
         self.view.set_terrain(
             model.height,
             model.vegetation,
@@ -276,16 +366,24 @@ class IslandWindow(QMainWindow):
             ((vent.row, vent.col) for vent in model.vents),
             cell_size=model.cell_size,
             selected_vent=self.vent_choice.currentIndex(),
+            water_contact=model.water_contact,
+            basalt_thickness=model.basalt_thickness,
+            vent_flows=self.cycle.effective_flows if self.volcanism else [0.0] * len(model.vents),
         )
-        if model.years < 1:
-            hours = model.years * 365.25 * 24
-            age = f"{self.locale.toString(hours, 'f', 0)} ч"
-        else:
-            age = f"{self.locale.toString(model.years, 'f', 0)} лет"
-        area = np.count_nonzero(surface > 0) * (model.cell_size / 1000) ** 2
-        self.age_value.setText(age)
-        self.area_value.setText(f"{self.locale.toString(area, 'f', 1)} км²")
-        self.height_value.setText(f"{self.locale.toString(float(surface.max()), 'f', 0)} м")
+        area = np.count_nonzero(model.height > 0) * (model.cell_size / 1000) ** 2
+        self.age_value.setText(self._time_text(model.years * 365.25 * 24))
+        self.area_value.setText(f"{self.locale.toString(area, 'f', 2)} км²")
+        self.height_value.setText(f"{self.locale.toString(float(model.height.max()), 'f', 1)} м")
+        birth = self.cycle.first_land_hours
+        history = (
+            "Подводная стадия" if birth is None
+            else f"Первая суша появилась через {self._time_text(birth)} от начала"
+        )
+        last_vent = next((e for e in reversed(self.cycle.event_log) if e.kind == "vent_opened"), None)
+        if last_vent:
+            history += f"  ·  Боковое жерло открылось на отметке {self._time_text(last_vent.hours)}"
+        self.land_event.setText(history)
+        self._show_activity()
 
 
 def main() -> int:
