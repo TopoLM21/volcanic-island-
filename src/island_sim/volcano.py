@@ -35,11 +35,15 @@ class EruptionCycle:
 
     def __init__(self, model: IslandModel, *, seed: int | None = None) -> None:
         self.model = model
-        self._random = Random(model.seed if seed is None else seed)
+        seed = model.seed if seed is None else seed
+        self._random = Random(seed)
+        # Deep supply is independent of the random pulses and local fissures.
+        self._supply_random = Random(f"{seed}:deep-supply")
         self._rift_azimuth = model.rift_azimuth + radians(self._random.uniform(-8.0, 8.0))
         self._hours = model.years * HOURS_PER_YEAR
         self.phase: Literal["repose", "eruption"] = "repose"
         self._phase_start = self._hours
+        self._recharge_start = self._hours
         # Start with an edifice that is already close to its initial failure threshold.
         self._phase_end = self._hours + self._random.uniform(6.0, 14.0)
         self._repose_pressure = 0.95
@@ -71,10 +75,16 @@ class EruptionCycle:
         return max(0.0, self._phase_end - self._hours)
 
     @property
+    def is_dormant(self) -> bool:
+        """Deep magma supply is interrupted during this part of the repose."""
+        return self.phase == "repose" and self._hours < self._recharge_start
+
+    @property
     def pressure(self) -> float:
         """Dimensionless chamber pressure, relative to the onset threshold."""
         if self.phase == "repose":
-            fraction = min(1.0, self.phase_hours / (self._phase_end - self._phase_start))
+            recharge = max(0.0, self._hours - self._recharge_start)
+            fraction = min(1.0, recharge / (self._phase_end - self._recharge_start))
             return self._repose_pressure + (1.0 - self._repose_pressure) * fraction
         return 1.0 - 0.82 * self._emitted / self._capacity
 
@@ -157,7 +167,14 @@ class EruptionCycle:
     def _advance_repose(self, target: float) -> None:
         end = min(target, self._phase_end)
         while self._hours < end:
-            next_weathering = self._weathered_through + WEATHERING_INTERVAL
+            interval = WEATHERING_INTERVAL
+            if self._phase_end - self._phase_start >= 100 * HOURS_PER_YEAR:
+                # Start with five years while the fresh surface changes fast.
+                # Older surfaces can use longer batches; the erosion model
+                # subdivides each batch according to the physical grid spacing.
+                age = self._weathered_through - self._phase_start
+                interval = max(interval, min(age, 1000 * HOURS_PER_YEAR))
+            next_weathering = self._weathered_through + interval
             self._cool_step(min(end, next_weathering))
             if self._hours >= next_weathering:
                 self._weather_repose()
@@ -292,7 +309,13 @@ class EruptionCycle:
         refill_rate = min(8.0, max(0.02, self._random.lognormvariate(log(0.48), 1.3)))
         sealing_hours = self._random.uniform(18, 72)
         refill_hours = self._emitted / (3600 * refill_rate)
-        self._phase_end = self._hours + min(125 * HOURS_PER_YEAR, sealing_hours + refill_hours)
+        self._recharge_start = self._hours
+        # A scenario parameter for occasional breaks between eruptive
+        # clusters. There is no universal recurrence rate for volcanoes.
+        if self._emitted > 0 and self._supply_random.random() < 0.08:
+            dormant_years = 10 ** self._supply_random.uniform(2.0, 4.0)
+            self._recharge_start += dormant_years * HOURS_PER_YEAR
+        self._phase_end = self._recharge_start + (sealing_hours + refill_hours)
         self._open_automatic = []
 
     def _open_fissure(self, feed: Vent) -> None:

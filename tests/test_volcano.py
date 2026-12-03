@@ -1,5 +1,6 @@
 import unittest
 from math import hypot
+from unittest.mock import patch
 
 import numpy as np
 
@@ -179,6 +180,49 @@ class EruptionCycleTests(unittest.TestCase):
         self.assertGreater(len(set(gap_hours[1:])), 1)
         self.assertAlmostEqual(left.model.years * HOURS_PER_YEAR, left.hours)
         np.testing.assert_array_equal(left.model.height, right.model.height)
+
+    def test_dormant_volcano_weathers_for_millennia_and_resumes_at_the_scheduled_time(self):
+        island = IslandModel(size=31, seed=1)
+        cycle = EruptionCycle(island)
+        cycle.advance_to_next_phase()
+        cycle.advance_to_next_phase()
+        self.assertTrue(cycle.is_dormant)
+        wait = cycle.hours_to_next_phase
+        self.assertGreater(wait / HOURS_PER_YEAR, 1000)
+        onset = cycle.hours + wait
+        residual_pressure = cycle.pressure
+        with patch.object(island, "step_erosion", wraps=island.step_erosion) as weather:
+            cycle.advance(wait / 2)
+            self.assertTrue(cycle.is_dormant)
+            self.assertEqual(cycle.pressure, residual_pressure)
+            self.assertFalse(any(cycle.effective_flows))
+            cycle.advance_to_next_phase()
+
+        weathered_years = sum(call.args[0] for call in weather.call_args_list)
+        self.assertAlmostEqual(weathered_years, wait / HOURS_PER_YEAR)
+        self.assertLess(weather.call_count, 30)
+        self.assertFalse(cycle.is_dormant)
+        self.assertEqual(cycle.phase, "eruption")
+        self.assertEqual(cycle.episode, 2)
+        self.assertEqual(cycle.event_log[-1].hours, onset)
+        self.assertAlmostEqual(island.years * HOURS_PER_YEAR, onset, delta=1e-6)
+
+        before = island.height + island.lava
+        cycle.advance(1 / 60)
+        self.assertAlmostEqual((cycle.hours - onset) * 60, 1.0, delta=1e-6)
+        self.assertGreater((island.height + island.lava - before).sum(), 0.0)
+
+    def test_manual_erosion_partway_through_dormancy_preserves_next_onset(self):
+        cycle = EruptionCycle(IslandModel(size=21, seed=1))
+        cycle.advance_to_next_phase()
+        cycle.advance_to_next_phase()
+        onset = cycle.hours + cycle.hours_to_next_phase
+        cycle.advance_erosion(300)
+        self.assertTrue(cycle.is_dormant)
+        self.assertEqual(cycle.episode, 1)
+        self.assertAlmostEqual(cycle.hours + cycle.hours_to_next_phase, onset)
+        cycle.advance_to_next_phase()
+        self.assertEqual(cycle.hours, onset)
 
 
 if __name__ == "__main__":

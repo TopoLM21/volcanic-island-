@@ -1,10 +1,14 @@
 import argparse
-from concurrent.futures import ThreadPoolExecutor, wait
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 from secrets import randbelow
+from threading import Event
 
 import numpy as np
-from PySide6.QtCore import QLocale, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtCore import QLocale, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QColor, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -18,7 +22,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
-    QProgressDialog,
     QPushButton,
     QSpinBox,
     QStackedWidget,
@@ -34,16 +37,20 @@ from .volcano import EruptionCycle
 MAX_SEED = 2**31 - 1  # Largest seed accepted by Qt's integer input.
 
 
-class _CalculationDialog(QProgressDialog):
-    calculation_finished = Signal()
+@dataclass
+class _PendingStep:
+    future: Future
+    cancel: Event
+    operation: Callable
+    args: tuple
 
-    def reject(self):
-        # A model step commits terrain incrementally. Only its completion
-        # may dismiss this dialog and re-enable editing the same island.
-        pass
 
-    def closeEvent(self, event):
-        event.ignore()
+def _run_step(cycle, cancel, operation, args):
+    # Small controls and the RNG are already private. Copy writable arrays on
+    # the worker so a fine grid never has to be duplicated by the GUI thread.
+    with cycle.model.background_step(cancel):
+        operation(cycle, *args)
+    return cycle
 
 
 class IslandWindow(QMainWindow):
@@ -57,10 +64,15 @@ class IslandWindow(QMainWindow):
         self.resize(1180, 740)
         self.setMinimumSize(900, 600)
 
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="island")
+        self._pending: _PendingStep | None = None
+        self._completion = QTimer(self, interval=20)
+        self._completion.timeout.connect(self._publish_step)
         self.view = TerrainView()
         self.view.cell_selected.connect(self._place_vent)
         self.timer = QTimer(self, interval=125)
         self.timer.timeout.connect(self._advance)
+        QApplication.instance().aboutToQuit.connect(self._stop_worker)
 
         central = QWidget()
         root = QVBoxLayout(central)
@@ -78,6 +90,7 @@ class IslandWindow(QMainWindow):
         self.cancel_placement.activated.connect(lambda: self._set_placement(None))
         self._set_placement(None)
         self._select_vent(0)
+        self._render(terrain_changed=True)
 
     def _build_header(self) -> QHBoxLayout:
         header = QHBoxLayout()
@@ -146,13 +159,16 @@ class IslandWindow(QMainWindow):
         if not accepted:
             if running:
                 self.timer.start()
+            self._update_playback()
             return
 
+        self._cancel_step()
         self._load_scenario(chosen_seed, chosen_spacing)
         self.scenario_button.setText(self._scenario_caption())
         self.run_button.setText("Старт")
         self.step_button.setEnabled(True)
         self.eruption_hours.setValue(6)
+        self.eruption_minutes.setValue(0)
         self.repose_days.setValue(90)
         self.erosion_years.setValue(500)
         with QSignalBlocker(self.vent_choice):
@@ -161,6 +177,7 @@ class IslandWindow(QMainWindow):
         self.modes.button(0).setChecked(True)
         self._change_mode(0)
         self._select_vent(0)
+        self._render(terrain_changed=True)
         self.view.reset_camera()
 
     @staticmethod
@@ -193,7 +210,14 @@ class IslandWindow(QMainWindow):
         layout.addLayout(mode_row)
 
         self.step_size = QStackedWidget()
-        self.eruption_hours = self._add_step_control("Шаг извержения, ч", 1, 48, 6, 1)
+        self.eruption_minutes = QSpinBox()
+        self.eruption_minutes.setRange(0, 59)
+        self.eruption_minutes.setSuffix(" мин")
+        self.eruption_minutes.setAccessibleName("Минуты шага извержения")
+        self.eruption_hours = self._add_step_control("Шаг извержения", 0, 48, 6, 1, self.eruption_minutes)
+        self.eruption_hours.setSuffix(" ч")
+        self.eruption_hours.setAccessibleName("Часы шага извержения")
+        self.eruption_hours.valueChanged.connect(self._limit_eruption_minutes)
         self.repose_days = self._add_step_control("Шаг покоя, суток", 1, 3650, 90, 1)
         self.erosion_years = self._add_step_control("Шаг эрозии, лет", 100, 10_000, 500, 100)
         self.step_size.setFixedHeight(self.step_size.sizeHint().height())
@@ -247,7 +271,15 @@ class IslandWindow(QMainWindow):
         layout.addWidget(self.hint)
         return sidebar
 
-    def _add_step_control(self, caption: str, minimum: int, maximum: int, initial: int, increment: int) -> QSpinBox:
+    def _limit_eruption_minutes(self, hours: int) -> None:
+        self.eruption_minutes.setRange(1 if hours == 0 else 0, 0 if hours == 48 else 59)
+
+    def _eruption_step_hours(self) -> float:
+        return self.eruption_hours.value() + self.eruption_minutes.value() / 60
+
+    def _add_step_control(
+        self, caption: str, minimum: int, maximum: int, initial: int, increment: int, minutes: QSpinBox | None = None
+    ) -> QSpinBox:
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -261,7 +293,11 @@ class IslandWindow(QMainWindow):
         control.setAccessibleName(caption)
         label.setBuddy(control)
         layout.addWidget(label)
-        layout.addWidget(control)
+        row = QHBoxLayout()
+        row.addWidget(control, 1)
+        if minutes is not None:
+            row.addWidget(minutes, 1)
+        layout.addLayout(row)
         self.step_size.addWidget(page)
         return control
 
@@ -291,7 +327,7 @@ class IslandWindow(QMainWindow):
         scene_tools.addWidget(self.ocean_visible)
         self.exaggerate_height = QCheckBox("Высота ×3")
         self.exaggerate_height.setToolTip("Увеличить вертикальный масштаб для просмотра мелких форм рельефа")
-        self.exaggerate_height.toggled.connect(self._render)
+        self.exaggerate_height.toggled.connect(lambda: self._render(terrain_changed=True))
         scene_tools.addWidget(self.exaggerate_height)
         layout.addLayout(scene_tools)
         footer = QHBoxLayout()
@@ -322,6 +358,8 @@ class IslandWindow(QMainWindow):
         return viewport
 
     def _change_mode(self, index: int) -> None:
+        if self.volcanism != (index == 0):
+            self._cancel_step()
         self.volcanism = index == 0
         self.add_button.setEnabled(self.volcanism)
         self.move_button.setEnabled(self.volcanism)
@@ -332,52 +370,91 @@ class IslandWindow(QMainWindow):
         vent = self.model.vents[self.vent_choice.currentIndex()]
         self.view.focus_cell(vent.row, vent.col)
 
+    def _update_playback(self) -> None:
+        active = self.timer.isActive() or self._pending is not None
+        self.run_button.setText("Пауза" if active else "Старт")
+        self.step_button.setEnabled(not active)
+
     def _toggle_running(self) -> None:
-        if self.timer.isActive():
+        if self.timer.isActive() or self._pending is not None:
             self.timer.stop()
-            self.run_button.setText("Старт")
+            self._cancel_step()
         else:
             self.timer.start()
-            self.run_button.setText("Пауза")
-        self.step_button.setEnabled(not self.timer.isActive())
+        self._update_playback()
 
     def _advance(self) -> None:
+        if self._pending is not None:
+            return  # Playback ticks must never build a backlog.
         if self.volcanism:
             if self.cycle.phase == "eruption":
-                hours = self.eruption_hours.value()
+                hours = self._eruption_step_hours()
             else:
                 hours = self.repose_days.value() * 24
-            self._calculate("Расчёт вулканизма…", self.cycle.advance, min(hours, self.cycle.hours_to_next_phase))
+            self._calculate(EruptionCycle.advance, min(hours, self.cycle.hours_to_next_phase))
         else:
-            years = self.erosion_years.value()
-            self._calculate(f"Расчёт эрозии за {self.locale.toString(years)} лет…", self.cycle.advance_erosion, years)
+            self._calculate(EruptionCycle.advance_erosion, self.erosion_years.value())
 
     def _advance_to_boundary(self) -> None:
-        self._calculate("Расчёт до смены фазы…", self.cycle.advance_to_next_phase)
+        if self._pending is not None and self._pending.operation is EruptionCycle.advance_to_next_phase:
+            return
+        self._cancel_step()
+        self._calculate(EruptionCycle.advance_to_next_phase)
 
-    def _calculate(self, message, operation, *args) -> None:
-        # Submit the original model call intact so GUI responsiveness never
-        # changes the integrator steps or the scenario's random sequence.
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            result = executor.submit(operation, *args)
-            if not wait((result,), timeout=0.25).done:
-                playing = self.timer.isActive()
-                self.timer.stop()
-                dialog = _CalculationDialog(message, "", 0, 0, self)
-                dialog.setWindowTitle("Вулканический остров")
-                dialog.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
-                dialog.setWindowModality(Qt.WindowModality.WindowModal)
-                dialog.setCancelButton(None)
-                dialog.calculation_finished.connect(dialog.accept, Qt.ConnectionType.QueuedConnection)
-                result.add_done_callback(lambda _: dialog.calculation_finished.emit())
-                try:
-                    dialog.exec()
-                finally:
-                    dialog.deleteLater()
-                    if playing:
-                        self.timer.start()
-            result.result()
-        self._render()
+    def _calculate(self, operation, *args) -> None:
+        # Keep the published frame available for picking, camera and controls.
+        # The worker takes ownership of its own terrain before writing to it.
+        arrays = {id(a): a for a in vars(self.model).values() if isinstance(a, np.ndarray)}
+        snapshot = deepcopy(self.cycle, arrays)
+        cancel = Event()
+        future = self._worker.submit(_run_step, snapshot, cancel, operation, args)
+        self._pending = _PendingStep(future, cancel, operation, args)
+        self._completion.start()
+        self._update_playback()
+
+    def _cancel_step(self) -> None:
+        if self._pending is not None:
+            self._pending.cancel.set()
+            self._pending.future.cancel()
+            self._pending = None
+            self._completion.stop()
+            self._update_playback()
+
+    def _vents_changed(self, *, placed: bool = False) -> None:
+        # A user edit during a step takes effect from the displayed state.
+        # The superseded worker cannot overwrite the new source or its rate.
+        pending = self._pending
+        if pending is not None:
+            self._cancel_step()
+            self._calculate(pending.operation, *pending.args)
+        # A new location on the finest map needs a locally detailed mesh
+        # immediately, including when the user places a vent while paused.
+        self._render(terrain_changed=placed and self.model.cell_size < 25)
+
+    def _publish_step(self) -> None:
+        pending = self._pending
+        if pending is None or not pending.future.done():
+            return
+        self._pending = None
+        self._completion.stop()
+        try:
+            cycle = pending.future.result()
+        except Exception as exc:
+            self.timer.stop()
+            self.hint.setText(f"Ошибка расчёта: {exc}")
+        else:
+            self.cycle, self.model = cycle, cycle.model
+            self._render(terrain_changed=True)
+        self._update_playback()
+
+    def _stop_worker(self) -> None:
+        self.timer.stop()
+        self._cancel_step()
+        self._worker.shutdown(wait=False, cancel_futures=True)
+
+    def closeEvent(self, event) -> None:
+        self._stop_worker()
+        super().closeEvent(event)
 
     def _select_vent(self, index: int) -> None:
         vent = self.model.vents[index]
@@ -391,11 +468,11 @@ class IslandWindow(QMainWindow):
 
     def _set_vent_rate(self, rate: int) -> None:
         self.model.vents[self.vent_choice.currentIndex()].intensity = rate
-        self._render()
+        self._vents_changed()
 
     def _set_vent_active(self, active: bool) -> None:
         self.model.vents[self.vent_choice.currentIndex()].active = active
-        self._render()
+        self._vents_changed()
 
     def _set_placement(self, action: str | None) -> None:
         self.placing = action
@@ -430,7 +507,7 @@ class IslandWindow(QMainWindow):
         else:
             self.model.move_vent(self.model.vents[selected], row, col)
         self._set_placement(None)
-        self._render()
+        self._vents_changed(placed=True)
 
     def _sync_vents(self) -> None:
         for index in range(self.vent_choice.count(), len(self.model.vents)):
@@ -438,10 +515,13 @@ class IslandWindow(QMainWindow):
             name = "Боковое жерло" if self.cycle.is_automatic(vent) else "Источник"
             self.vent_choice.addItem(f"{name} {index + 1}")
 
-    def _time_text(self, hours: float) -> str:
-        if hours < 48:
-            value, unit = hours, "ч"
-        elif hours < 365.25 * 24:
+    def _time_text(self, hours: float, *, show_minutes: bool = False) -> str:
+        if hours < 48 or show_minutes:
+            whole_hours, minutes = divmod(round(hours * 60), 60)
+            if not whole_hours:
+                return "<1 мин" if hours > 0 and not minutes else f"{minutes} мин"
+            return f"{whole_hours} ч {minutes} мин" if minutes else f"{whole_hours} ч"
+        if hours < 365.25 * 24:
             value, unit = hours / 24, "сут."
         else:
             value, unit = hours / (365.25 * 24), "г."
@@ -455,14 +535,16 @@ class IslandWindow(QMainWindow):
             active = cycle.phase == "eruption"
             if active:
                 label = f"Извержение № {cycle.episode}"
+            elif cycle.is_dormant:
+                label = "Длительный покой"
             elif cycle.episode:
                 label = "Вулканический покой"
             else:
                 label = "До первого извержения"
             self.phase_label.setText(label)
             clock = (
-                f"Идёт {self._time_text(cycle.phase_hours)}" if active
-                else f"Осталось {self._time_text(cycle.hours_to_next_phase)}"
+                f"Идёт {self._time_text(cycle.phase_hours, show_minutes=True)}" if active
+                else f"До извержения {self._time_text(cycle.hours_to_next_phase)}"
             )
             self.phase_clock.setText(f"{clock}  ·  Давление {cycle.pressure:.0%}")
             self.phase_clock.setToolTip("Давление в магматической камере относительно порога извержения")
@@ -485,22 +567,21 @@ class IslandWindow(QMainWindow):
         flow = rates[self.vent_choice.currentIndex()] if self.volcanism else 0.0
         self.flow_label.setText(f"Текущий расход   {self.locale.toString(float(flow), 'f', 1)} м³/с")
 
-    def _render(self) -> None:
+    def _render(self, *, terrain_changed: bool = False) -> None:
         model = self.model
         self._sync_vents()
-        self.view.set_terrain(
-            model.height,
-            model.vegetation,
-            model.lava,
-            model.rivers,
-            ((vent.row, vent.col) for vent in model.vents),
-            cell_size=model.cell_size,
-            selected_vent=self.vent_choice.currentIndex(),
-            water_contact=model.water_contact,
-            basalt_thickness=model.basalt_thickness,
-            vertical_exaggeration=3.0 if self.exaggerate_height.isChecked() else 1.0,
-            vent_flows=self.cycle.effective_flows if self.volcanism else [0.0] * len(model.vents),
-        )
+        vents = [(vent.row, vent.col) for vent in model.vents]
+        selected = self.vent_choice.currentIndex()
+        flows = self.cycle.effective_flows if self.volcanism else [0.0] * len(vents)
+        if terrain_changed:
+            self.view.set_terrain(
+                model.height, model.vegetation, model.lava, model.rivers, vents,
+                cell_size=model.cell_size, selected_vent=selected, water_contact=model.water_contact,
+                basalt_thickness=model.basalt_thickness, vent_flows=flows,
+                vertical_exaggeration=3.0 if self.exaggerate_height.isChecked() else 1.0,
+            )
+        else:
+            self.view.set_vent_markers(vents, selected, flows)
         area = np.count_nonzero(model.height > 0) * (model.cell_size / 1000) ** 2
         self.age_value.setText(self._time_text(model.years * 365.25 * 24))
         self.area_value.setText(f"{self.locale.toString(area, 'f', 2)} км²")

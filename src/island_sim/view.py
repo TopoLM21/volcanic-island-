@@ -109,18 +109,19 @@ class TerrainView(GLViewWidget):
         self._ripples = 0.026 * np.sin(yy * cell_size * 0.0047 + 1.25 * np.sin(xx * cell_size * 0.0013))
 
         indexes = np.arange(rows * cols, dtype=np.uint32).reshape(shape)
-        self._faces = _grid_faces(indexes)
-        # The sea is a flat plane with smoothly varying tint. Keep the terrain
-        # at full resolution and sample the water surface about every 100 m.
-        stride = max(1, round(100 / cell_size))
-        water_rows = np.r_[np.arange(0, rows - 1, stride), rows - 1]
-        water_cols = np.r_[np.arange(0, cols - 1, stride), cols - 1]
-        self._ocean_faces = _grid_faces(indexes[np.ix_(water_rows, water_cols)]) if stride > 1 else self._faces
+        self._draw_rows = self._draw_cols = None
         self._vertices = np.empty((rows * cols, 3), dtype=np.float32)
         self._vertices[:, 0] = xx.ravel() - (cols - 1) / 2
         self._vertices[:, 1] = yy.ravel() - (rows - 1) / 2
-        self._ocean_vertices = self._vertices.copy()
+        # The flat water surface only needs to sample its depth tint.
+        stride = max(1, round(100 / cell_size))
+        water_rows = np.r_[np.arange(0, rows - 1, stride), rows - 1]
+        water_cols = np.r_[np.arange(0, cols - 1, stride), cols - 1]
+        self._water_sample = np.ix_(water_rows, water_cols)
+        self._ocean_vertices = self._vertices[indexes[self._water_sample].ravel()]
         self._ocean_vertices[:, 2] = SEA_Z
+        water_ids = np.arange(len(self._ocean_vertices), dtype=np.uint32).reshape(len(water_rows), len(water_cols))
+        self._ocean_faces = _grid_faces(water_ids)
 
         # The exposed edges of the water show the depth of the rectangular model.
         self._boundary = np.concatenate((indexes[0, :-1], indexes[:-1, -1], indexes[-1, :0:-1], indexes[:0:-1, 0]))
@@ -129,10 +130,40 @@ class TerrainView(GLViewWidget):
         bottom = edge + self._boundary.size
         next_bottom = next_edge + self._boundary.size
         self._side_faces = np.column_stack((edge, bottom, next_edge, next_edge, bottom, next_bottom)).reshape(-1, 3)
-        corners = indexes[[0, 0, -1, -1, 0], [0, -1, -1, 0, 0]]
-        outline = self._ocean_vertices[corners]
+        outline = self._ocean_vertices[water_ids[[0, 0, -1, -1, 0], [0, -1, -1, 0, 0]]]
         outline[:, 2] += 0.025
         self._outline.setData(pos=outline)
+
+    def _terrain_sampling(self, surface, lava, basalt, vents):
+        # Resolve dry land, hot flows, new basalt and the vents at every model
+        # node. The smooth offshore substrate only needs a vertex every 40 m.
+        # Shared rows and columns give neighboring triangles matching edges.
+        if self._cell_size >= 25:
+            return tuple(np.arange(count) for count in surface.shape)
+        detailed = (surface >= -2.0) | (lava > 0.02)
+        if basalt is not None:
+            detailed |= basalt > 0.2
+        stride = max(1, round(40 / self._cell_size))
+        margin = int(np.ceil(250 / self._cell_size))
+        samples = []
+        for axis, count in enumerate(surface.shape):
+            need = detailed.any(axis=1 - axis)
+            need[1:] |= need[:-1].copy()
+            need[:-1] |= need[1:].copy()
+            for position in vents:
+                centre = position[axis]
+                need[max(0, centre - margin):centre + margin + 1] = True
+            need[::stride] = True
+            need[-1] = True
+            samples.append(np.flatnonzero(need))
+        return samples
+
+    @staticmethod
+    def _ocean_colors(surface, ripples):
+        depth = np.clip(-surface / 420, 0, 1)
+        colors = _blend((0.15, 0.53, 0.58), (0.055, 0.26, 0.41), depth**0.55)
+        colors += ripples[..., None]
+        return colors, depth
 
     def set_terrain(
         self,
@@ -169,36 +200,46 @@ class TerrainView(GLViewWidget):
             center_z = center.z() * vertical_exaggeration / self._vertical_exaggeration
             self.setCameraPosition(pos=QVector3D(center.x(), center.y(), center_z))
         self._vertical_exaggeration = vertical_exaggeration
+        vents = tuple(vents)
+        rows, cols = self._terrain_sampling(surface, lava, basalt_thickness, vents)
+        if not np.array_equal(rows, self._draw_rows) or not np.array_equal(cols, self._draw_cols):
+            self._draw_rows, self._draw_cols = rows, cols
+            draw_ids = np.arange(len(rows) * len(cols), dtype=np.uint32).reshape(len(rows), len(cols))
+            self._faces = _grid_faces(draw_ids)
+        full = (len(rows), len(cols)) == height.shape
+        sample = np.s_[:, :] if full else np.ix_(rows, cols)
+        self._draw_vertices = self._vertices.reshape(*height.shape, 3)[sample].reshape(-1, 3)
         self._terrain.setMeshData(
-            vertexes=self._vertices,
-            faces=self._faces,
-            vertexColors=self._terrain_colors(surface, scaled, vegetation, lava, rivers, water_contact, basalt_thickness),
+            vertexes=self._draw_vertices, faces=self._faces,
+            vertexColors=self._terrain_colors(
+                surface[sample], scaled[sample], vegetation[sample], lava[sample],
+                rivers[sample] if rivers is not None else None,
+                water_contact[sample] if water_contact is not None else None,
+                basalt_thickness[sample] if basalt_thickness is not None else None, self._texture[sample],
+            ),
         )
 
-        depth = np.clip(-surface / 420, 0, 1)
-        shallow_water = np.array((0.15, 0.53, 0.58), dtype=np.float32)
-        ocean = _blend(shallow_water, np.array((0.055, 0.26, 0.41)), depth**0.55)
-        ocean += self._ripples[..., None]
+        water_rgb, depth = self._ocean_colors(surface[self._water_sample], self._ripples[self._water_sample])
         self._ocean.setMeshData(
-            vertexes=self._ocean_vertices,
-            faces=self._ocean_faces,
-            vertexColors=_rgba(ocean, 0.22 + 0.13 * depth),
+            vertexes=self._ocean_vertices, faces=self._ocean_faces, vertexColors=_rgba(water_rgb, 0.22 + 0.13 * depth),
         )
-        self._set_water_sides(ocean.reshape(-1, 3))
-        self._set_vent_markers(vents, selected_vent, vent_flows)
+        edge_colors, _ = self._ocean_colors(surface.ravel()[self._boundary], self._ripples.ravel()[self._boundary])
+        self._set_water_sides(edge_colors)
+        self.set_vent_markers(vents, selected_vent, vent_flows)
         if grid_changed:
             self._terrain.show()
             self.set_ocean_visible(self._ocean_visible)
 
-    def _set_water_sides(self, ocean_colors: np.ndarray):
+    def _set_water_sides(self, edge_color: np.ndarray):
         bottom = self._vertices[self._boundary]
         bottom[:, 2] = np.minimum(bottom[:, 2], SEA_Z)
-        side_vertices = np.concatenate((self._ocean_vertices[self._boundary], bottom))
-        edge_color = ocean_colors[self._boundary]
+        top = bottom.copy()
+        top[:, 2] = SEA_Z
+        side_vertices = np.concatenate((top, bottom))
         side_colors = np.concatenate((_rgba(edge_color, 0.37), _rgba(edge_color * 0.57, 0.60)))
         self._water_sides.setMeshData(vertexes=side_vertices, faces=self._side_faces, vertexColors=side_colors)
 
-    def _terrain_colors(self, surface, scaled, vegetation, lava, rivers, water_contact, basalt_thickness) -> np.ndarray:
+    def _terrain_colors(self, surface, scaled, vegetation, lava, rivers, water_contact, basalt_thickness, texture) -> np.ndarray:
         vegetation = np.asarray(vegetation, dtype=np.float32)
         lava = np.asarray(lava, dtype=np.float32)
         low_rock = np.array((0.43, 0.37, 0.31), dtype=np.float32)
@@ -208,7 +249,7 @@ class TerrainView(GLViewWidget):
         deep_rock = np.array((0.14, 0.18, 0.21), dtype=np.float32)
         seabed = _blend(shelf_rock, deep_rock, np.clip(-surface / 460, 0, 1) ** 0.65)
         rgb = np.where(surface[..., None] < 0, seabed, rgb)
-        rgb += self._texture[..., None] * 0.034
+        rgb += texture[..., None] * 0.034
         shoreline = np.clip(1 - np.maximum(surface, 0) / 27, 0, 1)
         rgb = _blend(rgb, np.array((0.53, 0.45, 0.34)), shoreline * (surface >= 0))
 
@@ -220,16 +261,16 @@ class TerrainView(GLViewWidget):
                 np.array((0.235, 0.219, 0.194)),
                 np.clip((surface + 4) / 18, 0, 1),
             )
-            basalt += self._texture[..., None] * 0.045
+            basalt += texture[..., None] * 0.045
             rgb = _blend(rgb, basalt, coverage)
 
         green = _blend(
             np.array((0.17, 0.39, 0.20)),
             np.array((0.43, 0.59, 0.25)),
-            0.44 + self._texture * 0.27,
+            0.44 + texture * 0.27,
         )
         rgb = _blend(rgb, green, np.clip(vegetation * 1.35, 0, 1) ** 0.72)
-        slope_y, slope_x = np.gradient(scaled)
+        slope_y, slope_x = np.gradient(scaled, self._draw_rows, self._draw_cols)
         light = (0.80 + 0.47 * slope_x + 0.37 * slope_y) / np.sqrt(1 + slope_x**2 + slope_y**2)
         rgb *= (0.62 + 0.46 * np.clip(light, 0, 1))[..., None]
 
@@ -251,7 +292,7 @@ class TerrainView(GLViewWidget):
             rgb = _blend(rgb, np.array((0.66, 0.88, 0.94)), pale_edge)
         return _rgba(rgb)
 
-    def _set_vent_markers(
+    def set_vent_markers(
         self, vents: Iterable[tuple[int, int]], selected_vent: int | None, vent_flows: Iterable[float] | None
     ):
         self._vent_points = np.asarray(tuple(vents), dtype=np.intp).reshape(-1, 2)
@@ -271,6 +312,7 @@ class TerrainView(GLViewWidget):
             self._vent_radii[selected_vent] += 2.5
         self._vent_ring_colors = np.repeat(colors, 2 * (len(RING_OFFSETS) - 1), axis=0)
         self._last_marker_scale = None
+        self.update()
 
     def paintGL(self):
         marker_scale = 2 * self.opts["distance"] * tan(radians(self.opts["fov"] / 2)) / max(1, self.width())
@@ -351,9 +393,14 @@ class TerrainView(GLViewWidget):
             bounds = origin[:2] + along_ray[:, None] * direction[:2] + (half_cols, half_rows)
             begin = np.maximum(0, np.floor(bounds.min(axis=0)).astype(int) - 1)
             end = np.maximum(0, np.ceil(bounds.max(axis=0)).astype(int) + 1)
-            blocks = faces.reshape(rows - 1, cols - 1, 2, 3)
-            faces = blocks[begin[1]:end[1], begin[0]:end[0]].reshape(-1, 3)
-        a, b, c = self._vertices[faces].transpose(1, 0, 2)
+            blocks = faces.reshape(len(self._draw_rows) - 1, len(self._draw_cols) - 1, 2, 3)
+            region = []
+            for axis, ticks in ((1, self._draw_rows), (0, self._draw_cols)):
+                start = max(0, np.searchsorted(ticks, begin[axis], side="right") - 1)
+                stop = np.searchsorted(ticks, end[axis])
+                region.append(slice(start, stop))
+            faces = blocks[tuple(region)].reshape(-1, 3)
+        a, b, c = self._draw_vertices[faces].transpose(1, 0, 2)
         edge_ab, edge_ac = b - a, c - a
         cross = np.cross(direction, edge_ac)
         determinant = np.sum(edge_ab * cross, axis=1)
