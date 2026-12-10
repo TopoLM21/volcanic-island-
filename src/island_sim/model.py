@@ -13,8 +13,10 @@ from threading import Event
 import numpy as np
 
 DOMAIN_WIDTH_M = 10_000
-GRID_CELL_SIZES = (100, 50, 25, 10)
+DOMAIN_WIDTHS_M = (DOMAIN_WIDTH_M, 20_000)
+GRID_CELL_SIZES = (100, 50, 25, 10, 5, 2.5, 1)
 DEFAULT_CELL_SIZE = 50
+MAX_DENSE_GRID_SIZE = 1001
 MIN_MOBILE_LAVA_M = 0.075
 
 
@@ -39,7 +41,7 @@ class _Fissure:
     supply: float
 
 
-@dataclass(frozen=True)
+@dataclass
 class _EffusionFootprint:
     patch: tuple[slice, slice]
     center: tuple[int, int]
@@ -49,11 +51,24 @@ class _EffusionFootprint:
     apron: np.ndarray
     rim: tuple[np.ndarray, np.ndarray]
     rim_bias: np.ndarray
-    overflow_lobes: np.ndarray
+    rim_dy2: np.ndarray
+    rim_dx2: np.ndarray
     upstream: list[np.ndarray]
     branches: list[_Fissure]
     throat_heat: np.ndarray
     fracture: float
+    last_lip: int = -1
+    last_lobe: np.ndarray | None = None
+
+    def overflow_lobe(self, lip: int) -> np.ndarray:
+        # A 1 m vent apron can cover 411,000 nodes. Keep the active breach
+        # and build a new lobe only when the lava lake finds another outlet.
+        if self.last_lip != lip or self.last_lobe is None:
+            distance_sq = self.rim_dx2[lip] + self.rim_dy2[lip, :, None]
+            lobe = self.apron * np.exp(-0.5 * distance_sq / 62.0**2)
+            self.last_lobe = 0.14 * (self.apron / self.apron.sum()) + 0.86 * (lobe / lobe.sum())
+            self.last_lip = lip
+        return self.last_lobe
 
 
 @dataclass
@@ -68,32 +83,47 @@ class _RiverNetwork:
     rainfall: np.ndarray
 
 
-class IslandModel:
-    """Terrain and lava in metres, sea level at zero, and time in years.
+class _Geography:
+    """Procedural substrate on selected rows and columns of the physical map."""
 
-    All fields are indexed by row and column. Surface elevation during an
-    eruption is the sum of the solid terrain and liquid lava thickness.
-    Water contact, river visibility, and vegetation cover are scaled to 0–1.
-    """
+    _fields = ("_initial_seabed", "_tube_potential", "_rainfall", "_fluvial_erodibility")
 
-    def __init__(self, size: int = 101, seed: int = 42) -> None:
-        if not isinstance(size, Integral) or size < 5:
-            raise ValueError("Grid size must be an integer of at least 5.")
-
-        self._cancel_event: Event | None = None
-        self.size = int(size)
+    def __init__(
+        self, rows: np.ndarray, cols: np.ndarray, *, seed: int, domain_width: int, cell_size: float,
+        bed_only: bool = False, cancel: Event | None = None,
+    ) -> None:
         self.seed = int(seed)
-        self.cell_size = DOMAIN_WIDTH_M / (self.size - 1)
-        self.years = 0.0
-        self.vents = [Vent(self.size // 2, self.size // 2)]
+        self.domain_width = int(domain_width)
+        self.cell_size = cell_size
+        # Many temporary relief and noise arrays are needed per node.
+        # Generate tall patches in strips; only the four final fields span
+        # the whole patch. Global coordinates make strip boundaries invisible.
+        strip_rows = max(1, 500_000 // max(1, len(cols)))
+        if len(rows) <= strip_rows:
+            self._sample_substrate(rows, cols, bed_only)
+            return
+        names = ("_initial_seabed",) if bed_only else self._fields
+        arrays = {name: np.empty((len(rows), len(cols))) for name in names}
+        for top in range(0, len(rows), strip_rows):
+            if cancel is not None and cancel.is_set():
+                raise CancelledError
+            strip = slice(top, top + strip_rows)
+            self._sample_substrate(rows[strip], cols, bed_only)
+            for name, array in arrays.items():
+                array[strip] = getattr(self, name)
+        for name, array in arrays.items():
+            setattr(self, name, array)
+
+    def _sample_substrate(self, rows: np.ndarray, cols: np.ndarray, bed_only: bool) -> None:
         geology = Random(self.seed)
         self.rift_azimuth = geology.uniform(0, pi)
         self._dominant_flank = 1 if geology.getrandbits(1) else -1
         self._rift_bend = geology.uniform(-0.34, 0.34)
         self._rift_reach = geology.uniform(650.0, 950.0)
 
-        coordinates = np.linspace(-DOMAIN_WIDTH_M / 2, DOMAIN_WIDTH_M / 2, self.size)
-        x, y = np.meshgrid(coordinates, coordinates, sparse=True)
+        # Global node indices make overlapping windows sample the same substrate.
+        x = (cols * self.cell_size - self.domain_width / 2)[None, :]
+        y = (rows * self.cell_size - self.domain_width / 2)[:, None]
         along, across = self._rift_coordinates(x, y)
         bank_x = along / 3050.0 + 0.075
         bank_y = across / geology.uniform(1420.0, 1850.0) - 0.06
@@ -101,9 +131,9 @@ class IslandModel:
         bank_radius = np.hypot(bank_x, bank_y) * (
             1 + 0.13 * np.sin(3 * angle + 0.4) + 0.09 * np.cos(5 * angle - 0.6)
         )
-        rng = np.random.default_rng(seed)
-        broad_noise = self._noise(rng, 9)
-        fine_noise = self._noise(rng, 27)
+        rng = np.random.default_rng(self.seed)
+        broad_noise = self._noise(rng, 9, rows, cols)
+        fine_noise = self._noise(rng, 27, rows, cols)
         # The broad submarine shelf is the substrate for volcanic growth.
         bank = np.exp(-(bank_radius**4))
         basin = -415.0 + 59.0 * broad_noise + 19.0 * fine_noise + (31.0 * x - 27.0 * y) / 5000.0
@@ -153,12 +183,88 @@ class IslandModel:
         valley_reach = np.maximum(valley_along - valley_head, 0.0)
         valley = np.exp(-0.5 * (valley_across / valley_width) ** 2) * -np.expm1(-((valley_reach / 300.0) ** 2))
         shelf -= valley_depth * valley
-        self.height = basin * (1 - bank) + shelf * bank
-        self._initial_seabed = self.height.copy()
+        self._initial_seabed = basin * (1 - bank) + shelf * bank
+        if bed_only:
+            return
         self._tube_potential = (0.28 + 0.55 * self._splay_strength) * spur
         self._tube_potential *= np.exp(-0.5 * (ridge_distance / 0.42) ** 2)
         self._tube_potential *= -np.expm1(-((np.maximum(spur_along - 180.0, 0.0) / 350.0) ** 2))
-        # Surficial sediment is part of the elevation above, not extra fill.
+        self._rainfall = 1 + 0.36 * broad_noise + 0.20 * fine_noise
+        wind_azimuth = rng.uniform(0, 2 * pi)
+        self._wind_x = cos(wind_azimuth)
+        self._wind_y = sin(wind_azimuth)
+        self._fluvial_erodibility = 1 + 0.30 * self._noise(rng, 17, rows, cols)
+        # Shorter patches represent jointed rock and loose volcanic cover.
+        # Their ~110 m spacing stays fixed when the sampling grid changes.
+        self._fluvial_erodibility += 0.20 * self._noise(rng, 91, rows, cols)
+
+    def _noise(self, rng: np.random.Generator, resolution: int, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
+        """Sample the same physical noise lattice at any spacing or window origin."""
+        noise = rng.uniform(-1, 1, (resolution, resolution))
+        if not rows.size or not cols.size:
+            return np.empty((rows.size, cols.size))
+        # Keep all of the original 10 km knots and the scenario RNG sequence.
+        # The surrounding shelf uses an independent deterministic outer band.
+        pad = (resolution - 1) // 2 if self.domain_width > DOMAIN_WIDTH_M else 0
+        if pad:
+            exterior_rng = np.random.default_rng([self.seed, resolution, 1])
+            extended = exterior_rng.uniform(-1, 1, (resolution + 2 * pad,) * 2)
+            extended[pad:pad + resolution, pad:pad + resolution] = noise
+            noise = extended
+        points = np.arange(-pad, resolution + pad)
+        # The lattice's knot zero lies at -5 km, on both maps.
+        offset = (self.domain_width - DOMAIN_WIDTH_M) / (2 * self.cell_size)
+        scale = (resolution - 1) / (DOMAIN_WIDTH_M / self.cell_size)
+        x = (cols - offset) * scale
+        y = (rows - offset) * scale
+        along_rows = np.array([np.interp(x, points, row) for row in noise])
+        return np.array([np.interp(y, points, col) for col in along_rows.T]).T
+
+    def _rift_coordinates(self, x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Coordinates in metres along and across the volcanic rift."""
+        rift_x, rift_y = cos(self.rift_azimuth), sin(self.rift_azimuth)
+        along = rift_x * x + rift_y * y
+        across = rift_x * y - rift_y * x
+        across -= self._rift_bend * along**2 / (550.0 + np.abs(along))
+        return along, across
+
+
+class IslandModel(_Geography):
+    """Terrain and lava in metres, sea level at zero, and time in years.
+
+    All fields are indexed by row and column. Surface elevation during an
+    eruption is the sum of the solid terrain and liquid lava thickness.
+    Water contact, river visibility, and vegetation cover are scaled to 0–1.
+    """
+
+    def __init__(
+        self, size: int = 101, seed: int = 42, *, domain_width: int = DOMAIN_WIDTH_M,
+        cell_size: float | None = None, origin: tuple[int, int] = (0, 0), cancel: Event | None = None,
+    ) -> None:
+        if not isinstance(size, Integral) or size < 5:
+            raise ValueError("Grid size must be an integer of at least 5.")
+        if domain_width not in DOMAIN_WIDTHS_M:
+            raise ValueError(f"Map width in metres must be one of {DOMAIN_WIDTHS_M}.")
+        spacing = domain_width / (size - 1) if cell_size is None else float(cell_size)
+        if not isfinite(spacing) or spacing <= 0:
+            raise ValueError("Cell size must be positive and finite.")
+        if len(origin) != 2 or not all(isinstance(i, Integral) and i >= 0 for i in origin):
+            raise ValueError("Grid origin must be a pair of nonnegative indices.")
+        if (max(origin) + size - 1) * spacing > domain_width + 1e-8:
+            raise ValueError("Requested grid extends beyond the map.")
+
+        self._cancel_event = cancel
+        self._check_cancelled()
+        self.size = int(size)
+        self.origin = tuple(map(int, origin))
+        self.years = 0.0
+        self.vents = [Vent(self.size // 2, self.size // 2)]
+        indices = np.arange(self.size)
+        super().__init__(indices + self.origin[0], indices + self.origin[1],
+                         seed=seed, domain_width=domain_width, cell_size=spacing, cancel=cancel)
+        self._check_cancelled()
+        self.height = self._initial_seabed.copy()
+        # Surficial sediment is already included in the elevation.
         self._marine_sediment = 2.0 + 3.0 * np.exp(self.height / 125.0)
         self._marine_displacement = np.zeros_like(self.height)
         self.coastal_sediment_export_m3 = 0.0
@@ -169,14 +275,6 @@ class IslandModel:
         self.river_deposited_m3 = 0.0
         self.river_exported_m3 = 0.0
         self.vegetation = np.zeros_like(self.height)
-        self._rainfall = 1 + 0.36 * broad_noise + 0.20 * fine_noise
-        wind_azimuth = rng.uniform(0, 2 * pi)
-        self._wind_x = cos(wind_azimuth)
-        self._wind_y = sin(wind_azimuth)
-        self._fluvial_erodibility = 1 + 0.30 * self._noise(rng, 17)
-        # Shorter patches represent jointed rock and loose volcanic cover.
-        # Their ~110 m spacing stays fixed when the sampling grid changes.
-        self._fluvial_erodibility += 0.20 * self._noise(rng, 91)
         self._cells = np.arange(self.size**2).reshape(self.height.shape)
 
         self._neighbors = []
@@ -209,32 +307,68 @@ class IslandModel:
             raise CancelledError
 
     @classmethod
-    def from_cell_size(cls, cell_size: int = DEFAULT_CELL_SIZE, *, seed: int = 42) -> "IslandModel":
-        """Start the same 10 km scenario at a supported spacing in metres."""
+    def from_cell_size(
+        cls, cell_size: float = DEFAULT_CELL_SIZE, *, seed: int = 42, domain_width: int = DOMAIN_WIDTH_M,
+    ) -> "IslandModel":
+        """Start a scenario at the selected physical width and spacing, in metres."""
         if cell_size not in GRID_CELL_SIZES:
             raise ValueError(f"Cell size in metres must be one of {GRID_CELL_SIZES}.")
-        return cls(size=int(DOMAIN_WIDTH_M / cell_size) + 1, seed=seed)
+        if domain_width not in DOMAIN_WIDTHS_M:
+            raise ValueError(f"Map width in metres must be one of {DOMAIN_WIDTHS_M}.")
+        size = round(domain_width / cell_size) + 1
+        if size > MAX_DENSE_GRID_SIZE:
+            from .regional import RegionalIsland
+            return RegionalIsland(cell_size, seed=seed, domain_width=domain_width)
+        return cls(size=size, seed=seed, domain_width=domain_width)
 
     @property
     def basalt_thickness(self) -> np.ndarray:
         """Net rock buildup above the seabed, excluding marine sediment transport."""
         return np.maximum(self.height - self._initial_seabed - self._marine_displacement, 0)
 
-    def _noise(self, rng: np.random.Generator, resolution: int) -> np.ndarray:
-        """Interpolate random values on a coarse grid to create smooth relief."""
-        noise = rng.uniform(-1, 1, (resolution, resolution))
-        points = np.arange(resolution)
-        samples = np.linspace(0, resolution - 1, self.size)
-        along_rows = np.array([np.interp(samples, points, row) for row in noise])
-        return np.array([np.interp(samples, points, col) for col in along_rows.T]).T
+    def max_lava(self) -> float:
+        return float(self.lava.max())
 
-    def _rift_coordinates(self, x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Coordinates in metres along and across the volcanic rift."""
-        rift_x, rift_y = cos(self.rift_azimuth), sin(self.rift_azimuth)
-        along = rift_x * x + rift_y * y
-        across = rift_x * y - rift_y * x
-        across -= self._rift_bend * along**2 / (550.0 + np.abs(along))
-        return along, across
+    def max_height(self) -> float:
+        return float(self.height.max())
+
+    def max_surface_height(self) -> float:
+        return float((self.height + self.lava).max())
+
+    def land_area_km2(self) -> float:
+        return np.count_nonzero(self.height > 0) * (self.cell_size / 1000)**2
+
+    def sample_heights(self, rows, cols) -> np.ndarray:
+        return self.height[np.ix_(rows, cols)]
+
+    def snapshot_arrays(self):
+        return (field for field in vars(self).values() if isinstance(field, np.ndarray))
+
+    @staticmethod
+    def sample_geography(
+        rows, cols, *, seed: int, domain_width: int, cell_size: float, fields: Sequence[str] | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Sample original terrain at global node indices, without creating a full grid."""
+        rows, cols = np.asarray(rows), np.asarray(cols)
+        for axis in (rows, cols):
+            if axis.ndim != 1 or not np.issubdtype(axis.dtype, np.integer):
+                raise ValueError("Geographic samples must be one-dimensional vectors of grid indices.")
+            if axis.size and (axis.min() < 0 or axis.max() * cell_size > domain_width + 1e-8):
+                raise ValueError("Requested sample is outside the map.")
+        supported = (*_Geography._fields, "height", "_marine_sediment")
+        names = supported if fields is None else tuple(fields)
+        if any(name not in supported for name in names):
+            raise ValueError("Unsupported geographic field.")
+        bed_only = all(name in ("height", "_initial_seabed", "_marine_sediment") for name in names)
+        geography = _Geography(rows, cols, seed=seed, domain_width=domain_width, cell_size=cell_size,
+                               bed_only=bed_only)
+        samples = {name: getattr(geography, name) for name in names if name in _Geography._fields}
+        bed = geography._initial_seabed
+        if "height" in names:
+            samples["height"] = bed
+        if "_marine_sediment" in names:
+            samples["_marine_sediment"] = 2.0 + 3.0 * np.exp(bed / 125.0)
+        return samples
 
     def _fissure(self, vent: Vent, length: float, angle: float, bend: float, supply: float) -> _Fissure:
         """Sample a narrow, continuous fracture rooted at the vent, in metres."""
@@ -345,6 +479,10 @@ class IslandModel:
         hours = self._nonnegative(hours, "Eruption duration")
         if hours == 0:
             return
+        self._advance_lava(hours, self._eruption_sources(effusion_profile))
+        self.years += hours / (365.25 * 24)
+
+    def _eruption_sources(self, effusion_profile: Sequence[tuple[Vent, float]] | None) -> list[tuple[Vent, float]]:
         if effusion_profile is None:
             effusion_profile = [(vent, vent.intensity) for vent in self.vents if vent.active]
 
@@ -359,8 +497,7 @@ class IslandModel:
             if rate > 0:
                 sources.append((vent, rate))
 
-        self._advance_lava(hours, sources)
-        self.years += hours / (365.25 * 24)
+        return sources
 
     def advance_repose(self, hours: float) -> None:
         """Advance the clock and let existing flows spread and cool without effusion."""
@@ -407,11 +544,8 @@ class IslandModel:
                            col_start, col_end - 1) - col_start
         rim = rim_rows, rim_cols
         rim_bias = -2.5 * np.cos(azimuths - self._spur_azimuth)
-        lobes = []
-        for rim_row, rim_col in zip(*rim):
-            distance_sq = (x - x[rim_col]) ** 2 + (y - y[rim_row, 0]) ** 2
-            lobe = apron * np.exp(-0.5 * distance_sq / 62.0**2)
-            lobes.append(lobe / lobe.sum())
+        rim_dx2 = (x - x[rim_cols, None]) ** 2
+        rim_dy2 = (y[:, 0] - y[rim_rows, 0, None]) ** 2
         direction = self.rift_azimuth + (pi if self._dominant_flank < 0 else 0)
         bend = self._rift_bend * self._dominant_flank
         branches = [
@@ -433,7 +567,7 @@ class IslandModel:
         span = np.maximum(steps, 1)
         parent_y = dy + center[0] - np.rint(dy / span).astype(np.intp)
         parent_x = dx + center[1] - np.rint(dx / span).astype(np.intp)
-        parent = (parent_y * radius.shape[1] + parent_x).ravel()
+        parent = (parent_y * radius.shape[1] + parent_x).astype(np.int32).ravel()
         upstream = []
         for _ in range(int(steps.max()).bit_length()):
             upstream.append(parent)
@@ -441,8 +575,8 @@ class IslandModel:
         pressure = intensity / (intensity + 75.0)
         fracture = float(np.clip((pressure - 0.47) / 0.37, 0, 1))
         return _EffusionFootprint(
-            patch, center, near_vent, thickness, mouth / mouth.sum(), apron / apron.sum(),
-            rim, rim_bias, np.asarray(lobes), upstream, branches, heat * throat, fracture,
+            patch, center, near_vent, thickness, mouth / mouth.sum(), apron,
+            rim, rim_bias, rim_dy2, rim_dx2, upstream, branches, heat * throat, fracture,
         )
 
     def _feed_vent(self, footprint: _EffusionFootprint, volume_depth: float, spill: float) -> None:
@@ -460,8 +594,7 @@ class IslandModel:
         open_lips = connected[footprint.rim]
         if spill > 0 and np.any(open_lips):
             lip = np.argmin(np.where(open_lips, surface[footprint.rim] + footprint.rim_bias, np.inf))
-            lobe = 0.14 * footprint.apron + 0.86 * footprint.overflow_lobes[lip]
-            overflow = np.minimum(spill * volume_depth * lobe, room)
+            overflow = np.minimum(spill * volume_depth * footprint.overflow_lobe(lip), room)
             lava += overflow
             room -= overflow
             volume_depth -= overflow.sum()
@@ -484,14 +617,18 @@ class IslandModel:
         footprints = [self._source_footprint(vent, rate, step_hours) for vent, rate in sources]
 
         vent_heat = np.zeros_like(self.lava) if footprints else None
+        # On fine grids a box enclosing every potential fissure tip can span
+        # millions of unheated cells. Rebound the stencil after actual discharge.
+        follow_outlets = self.cell_size < 10 and any(fp.fracture for fp in footprints)
         for step in range(steps):
             self._check_cancelled()
             # Transport can cross at most one grid edge per substep. This halo
             # makes the stencil identical to the full-grid update for 12 steps.
-            if step % 12 == 0:
+            if not follow_outlets and step % 12 == 0:
                 window = self._lava_window(footprints, min(12, steps - step))
             if vent_heat is not None:
-                vent_heat[window] = 0
+                for footprint in footprints:
+                    vent_heat[footprint.patch] = 0
             elif self.lava[window].max() <= MIN_MOBILE_LAVA_M:
                 # The residual layer is below the mobile thickness everywhere.
                 self._cool_lava((steps - step) * step_hours, patch=window)
@@ -524,6 +661,8 @@ class IslandModel:
                     local_supply += self._feed_fissures(footprint.branches, footprint.thickness * fissure_share)
                 self._feed_vent(footprint, local_supply, spill)
                 np.maximum(vent_heat[patch], pond * footprint.throat_heat, out=vent_heat[patch])
+            if follow_outlets:
+                window = self._lava_window(footprints, 1)
             channel_depth_factor = self._move_lava(step_hours, window)
             if not footprints and channel_depth_factor is None:
                 # Freezing changes the liquid fraction but leaves the free
@@ -536,7 +675,7 @@ class IslandModel:
         active = (self.lava > 0) | (self.water_contact > 0)
         for footprint in footprints:
             active[footprint.patch] |= footprint.apron > 0
-            if footprint.fracture:
+            if footprint.fracture and self.cell_size >= 10:
                 for branch in footprint.branches:
                     active.flat[branch.cells] = True
         bounds = []
@@ -649,7 +788,7 @@ class IslandModel:
         steep_grade = np.maximum(slope - 0.07, 0.0)
         return 1.0 + 3.0 * exposed * mobile_share * steep_grade / (steep_grade + 0.09)
 
-    def step_erosion(self, years: float = 500.0, *, advance_clock: bool = True) -> None:
+    def step_erosion(self, years: float = 500.0, *, advance_clock: bool = True, _offshore=None) -> None:
         """Apply geological changes, optionally to time already counted by the caller."""
         years = self._nonnegative(years, "Erosion duration")
         if years == 0:
@@ -690,7 +829,7 @@ class IslandModel:
             self._erode_hillslopes(millennia)
             ocean = self._ocean_mask()
             wave_exposure = self._abrade_coast(millennia, ocean)
-            self._redistribute_seafloor(millennia, ocean)
+            self._redistribute_seafloor(millennia, ocean, _offshore)
             if drainage is not None:
                 self._grow_vegetation(previous_height, drainage, wave_exposure, 1000 * millennia)
             else:
@@ -944,12 +1083,14 @@ class IslandModel:
         self.coastal_sediment_export_m3 += float(removed.sum() - retained.sum()) * self.cell_size**2
         return exposure
 
-    def _redistribute_seafloor(self, millennia: float, ocean: np.ndarray) -> None:
+    def _redistribute_seafloor(self, millennia: float, ocean: np.ndarray, offshore=None) -> None:
         """Move loose sediment downhill on the bottom connected to the ocean."""
         if not ocean.any():
             return
 
-        height = self.height
+        height, sediment = self.height, self._marine_sediment
+        if offshore is not None:
+            height, sediment, ocean = offshore.embed(height, sediment, ocean)
         outgoing = np.zeros_like(height)
         transfers = []
         time_per_area = 1000.0 * millennia / self.cell_size**2
@@ -970,7 +1111,7 @@ class IslandModel:
 
         # Each cell shares its finite loose sediment layer across the outgoing edges.
         share = np.divide(
-            np.minimum(self._marine_sediment, outgoing), outgoing,
+            np.minimum(sediment, outgoing), outgoing,
             out=np.zeros_like(outgoing), where=outgoing > 0,
         )
         change = np.zeros_like(height)
@@ -979,9 +1120,11 @@ class IslandModel:
             change[source] -= limited
             change[destination] += limited
 
-        previous_height = height.copy()
-        height += change
-        self._marine_displacement += height - previous_height
+        if offshore is not None:
+            change = change[offshore.interior]
+        previous_height = self.height.copy()
+        self.height += change
+        self._marine_displacement += self.height - previous_height
         np.maximum(self._marine_sediment + change, 0.0, out=self._marine_sediment)
 
     def _ocean_mask(self) -> np.ndarray:

@@ -1,7 +1,7 @@
 """OpenGL view of the simulation's elevation grid."""
 
 from collections.abc import Iterable
-from math import hypot, isfinite, radians, tan
+from math import ceil, hypot, isfinite, radians, tan
 
 import numpy as np
 from OpenGL import GL
@@ -49,10 +49,12 @@ class TerrainView(GLViewWidget):
         self.setFormat(surface_format)
         self.setBackgroundColor("#101b27")
         self._grid_shape = None
+        self._world = None
         self._vertices = None
         self._scene_top = 0.0
         self._vertical_exaggeration = 1.0
         self._vent_points = np.empty((0, 2))
+        self._selected_point = None
         self._last_marker_scale = None
         self._placement_enabled = False
         self._placement_press = None
@@ -100,10 +102,15 @@ class TerrainView(GLViewWidget):
         """Frame about 1.8 kilometres around a source at its current elevation."""
         if self._vertices is None:
             return
-        position = self._vertices.reshape(*self._grid_shape, 3)[row, col]
+        if self._world is None:
+            z = self._vertices.reshape(*self._grid_shape, 3)[row, col, 2]
+        else:
+            fields = self._world.sample_fields(np.array([row]), np.array([col]))
+            z = (fields["height"][0, 0] + fields["lava"][0, 0]) * self._vertical_exaggeration / self._cell_size
+        position = QVector3D(col - (self._grid_shape[1] - 1) / 2, row - (self._grid_shape[0] - 1) / 2, z)
         self.opts["fov"] = 58
         distance = 900 / (self._cell_size * tan(radians(self.opts["fov"] / 2)))
-        self.setCameraPosition(pos=QVector3D(*position), distance=distance, elevation=48)
+        self.setCameraPosition(pos=position, distance=distance, elevation=48)
 
     def set_placement_enabled(self, enabled: bool):
         self._placement_enabled = enabled
@@ -116,23 +123,30 @@ class TerrainView(GLViewWidget):
         for item in (self._ocean, self._water_sides, self._outline):
             item.setVisible(visible and self._vertices is not None)
 
-    def _build_grid(self, shape: tuple[int, int], cell_size: float):
+    def _build_grid(self, shape, cell_size, row_ticks, col_ticks):
         self._grid_shape = shape
-        rows, cols = shape
-        yy, xx = np.indices(shape, dtype=np.float32)
-        rock_texture = np.random.default_rng(78).normal(0, 0.34, shape)
-        self._texture = np.clip(rock_texture, -1, 1).astype(np.float32)
+        self._mesh_rows, self._mesh_cols = row_ticks, col_ticks
+        rows, cols = len(row_ticks), len(col_ticks)
+        xx, yy = np.meshgrid(col_ticks.astype(np.float32), row_ticks.astype(np.float32))
+        if self._world is None:
+            rock_texture = np.random.default_rng(78).normal(0, 0.34, shape)
+            self._texture = np.clip(rock_texture, -1, 1).astype(np.float32)
+        else:
+            # Hash the global node, so its colour stays put through a zoom.
+            bits = row_ticks[:, None].astype(np.uint32) * 2246822519 + col_ticks.astype(np.uint32)
+            bits = (bits ^ (bits >> 16)) * 3266489917
+            self._texture = ((bits >> 8).astype(np.float32) / (1 << 24) - 0.5) * 1.2
         self._ripples = 0.026 * np.sin(yy * cell_size * 0.0047 + 1.25 * np.sin(xx * cell_size * 0.0013))
 
-        indexes = np.arange(rows * cols, dtype=np.uint32).reshape(shape)
+        indexes = np.arange(rows * cols, dtype=np.uint32).reshape(rows, cols)
         self._draw_rows = self._draw_cols = None
         self._vertices = np.empty((rows * cols, 3), dtype=np.float32)
-        self._vertices[:, 0] = xx.ravel() - (cols - 1) / 2
-        self._vertices[:, 1] = yy.ravel() - (rows - 1) / 2
+        self._vertices[:, 0] = xx.ravel() - (shape[1] - 1) / 2
+        self._vertices[:, 1] = yy.ravel() - (shape[0] - 1) / 2
         # The flat water surface only needs to sample its depth tint.
         stride = max(1, round(100 / cell_size))
-        water_rows = np.r_[np.arange(0, rows - 1, stride), rows - 1]
-        water_cols = np.r_[np.arange(0, cols - 1, stride), cols - 1]
+        water_rows = np.unique(np.r_[np.searchsorted(row_ticks, np.arange(0, shape[0] - 1, stride)), rows - 1])
+        water_cols = np.unique(np.r_[np.searchsorted(col_ticks, np.arange(0, shape[1] - 1, stride)), cols - 1])
         self._water_sample = np.ix_(water_rows, water_cols)
         self._ocean_vertices = self._vertices[indexes[self._water_sample].ravel()]
         self._ocean_vertices[:, 2] = SEA_Z
@@ -197,11 +211,73 @@ class TerrainView(GLViewWidget):
         vertical_exaggeration: float = 1.0,
     ):
         """Update the meshes with elevation, cell size and cooled basalt thickness in metres."""
+        self._world = None
+        vents = tuple(vents)
+        rows, cols = (np.arange(count) for count in height.shape)
+        self._update_mesh(height, vegetation, lava, rivers, vents, water_contact, basalt_thickness,
+                          height.shape, cell_size, rows, cols, vertical_exaggeration)
+        self.set_vent_markers(vents, selected_vent, vent_flows)
+
+    def set_world(self, model, vents=(), *, selected_vent=None, vent_flows=None, vertical_exaggeration=1.0):
+        """Render a published regional model in its global logical coordinates."""
+        self._world = model
+        self._world_exaggeration = vertical_exaggeration
+        self.set_vent_markers(vents, selected_vent, vent_flows)
+        self._refresh_world(force=True)
+
+    def _world_axes(self, overview):
+        # Bound GPU memory independently of the simulation size. Keep a coarse
+        # global grid and insert finer coordinates around the camera target.
+        # The shared axes join the two resolutions without cracks or overlap.
+        last = self._world.size - 1
+        coarse = max(1, ceil(last / 320))
+        half_width = self.opts["distance"] * tan(radians(self.opts["fov"] / 2))
+        radius = half_width * 1.35 * max(1.0, self.height() / max(1, self.width()))
+        # Power-of-two strides keep most samples fixed when changing detail.
+        target_step = max(1, ceil(radius / 160))
+        fine = 1 << (target_step - 1).bit_length()
+        zoomed = not overview and fine < coarse
+        # Most of the distant seabed is outside the frustum in a close-up.
+        # Leave a sparser mesh there for oblique views of the horizon.
+        outer_step = max(1, ceil(last / 128)) if zoomed else coarse
+        base = np.r_[np.arange(0, last, outer_step), last]
+        center = self.opts["center"]
+        axes = []
+        for axis, position in enumerate((center.y(), center.x())):
+            ticks = base
+            if zoomed:
+                block = 32 * fine
+                middle = round((position + last / 2) / block) * block
+                span = 160 * fine
+                start = max(0, middle - span)
+                stop = min(last, middle + span)
+                ticks = np.union1d(ticks, np.arange(start, stop + 1, fine))
+            if self._selected_point is not None:
+                # A newly placed source can fit between two overview nodes.
+                vent = self._selected_point[axis]
+                ticks = np.union1d(ticks, np.arange(max(0, vent - 1), min(last, vent + 1) + 1))
+            axes.append(ticks)
+        return axes
+
+    def _refresh_world(self, force=False):
+        model = self._world
+        shape = (model.size, model.size)
+        new_map = self._grid_shape != shape or self._cell_size != model.cell_size
+        rows, cols = self._world_axes(new_map)
+        if not force and np.array_equal(self._mesh_rows, rows) and np.array_equal(self._mesh_cols, cols):
+            return
+        fields = model.sample_fields(rows, cols)
+        self._update_mesh(fields["height"], fields["vegetation"], fields["lava"], fields["rivers"], (),
+                          fields["water_contact"], fields["basalt_thickness"], shape, model.cell_size,
+                          rows, cols, self._world_exaggeration)
+
+    def _update_mesh(self, height, vegetation, lava, rivers, vents, water_contact, basalt_thickness,
+                     shape, cell_size, row_ticks, col_ticks, vertical_exaggeration):
         if not isfinite(vertical_exaggeration) or vertical_exaggeration <= 0:
             raise ValueError("Vertical exaggeration must be finite and positive.")
-        grid_changed = self._grid_shape != height.shape or self._cell_size != cell_size
-        if grid_changed:
-            self._build_grid(height.shape, cell_size)
+        grid_changed = self._grid_shape != shape or self._cell_size != cell_size
+        if grid_changed or not np.array_equal(self._mesh_rows, row_ticks) or not np.array_equal(self._mesh_cols, col_ticks):
+            self._build_grid(shape, cell_size, row_ticks, col_ticks)
 
         self._cell_size = cell_size
         # OpenGL consumes 32-bit geometry and color. Keep the physics arrays
@@ -217,14 +293,18 @@ class TerrainView(GLViewWidget):
             center_z = center.z() * vertical_exaggeration / self._vertical_exaggeration
             self.setCameraPosition(pos=QVector3D(center.x(), center.y(), center_z))
         self._vertical_exaggeration = vertical_exaggeration
-        vents = tuple(vents)
-        rows, cols = self._terrain_sampling(surface, lava, basalt_thickness, vents)
-        if not np.array_equal(rows, self._draw_rows) or not np.array_equal(cols, self._draw_cols):
-            self._draw_rows, self._draw_cols = rows, cols
-            draw_ids = np.arange(len(rows) * len(cols), dtype=np.uint32).reshape(len(rows), len(cols))
+        if self._world is None:
+            rows, cols = self._terrain_sampling(surface, lava, basalt_thickness, vents)
+            draw_rows, draw_cols = row_ticks[rows], col_ticks[cols]
+            full = (len(rows), len(cols)) == height.shape
+            sample = np.s_[:, :] if full else np.ix_(rows, cols)
+        else:
+            draw_rows, draw_cols = row_ticks, col_ticks
+            sample = np.s_[:, :]
+        if not np.array_equal(draw_rows, self._draw_rows) or not np.array_equal(draw_cols, self._draw_cols):
+            self._draw_rows, self._draw_cols = draw_rows, draw_cols
+            draw_ids = np.arange(len(draw_rows) * len(draw_cols), dtype=np.uint32).reshape(len(draw_rows), len(draw_cols))
             self._faces = _grid_faces(draw_ids)
-        full = (len(rows), len(cols)) == height.shape
-        sample = np.s_[:, :] if full else np.ix_(rows, cols)
         self._draw_vertices = self._vertices.reshape(*height.shape, 3)[sample].reshape(-1, 3)
         self._terrain.setMeshData(
             vertexes=self._draw_vertices, faces=self._faces,
@@ -242,7 +322,7 @@ class TerrainView(GLViewWidget):
         )
         edge_colors, _ = self._ocean_colors(surface.ravel()[self._boundary], self._ripples.ravel()[self._boundary])
         self._set_water_sides(edge_colors)
-        self.set_vent_markers(vents, selected_vent, vent_flows)
+        self._last_marker_scale = None
         if grid_changed:
             self._terrain.show()
             self.set_ocean_visible(self._ocean_visible)
@@ -316,6 +396,7 @@ class TerrainView(GLViewWidget):
         count = len(self._vent_points)
         self._vent_rings.setVisible(count > 0)
         if not count:
+            self._selected_point = None
             return
 
         colors = np.tile(SECONDARY_VENT_COLOR, (count, 1))
@@ -325,13 +406,17 @@ class TerrainView(GLViewWidget):
             colors[idle, :3] *= 0.59
         self._vent_radii = np.full(count, 5.0)
         self._vent_radii[0] = 6.0
+        self._selected_point = self._vent_points[0]
         if selected_vent is not None and 0 <= selected_vent < count:
+            self._selected_point = self._vent_points[selected_vent]
             self._vent_radii[selected_vent] += 2.5
         self._vent_ring_colors = np.repeat(colors, 2 * (len(RING_OFFSETS) - 1), axis=0)
         self._last_marker_scale = None
         self.update()
 
     def paintGL(self):
+        if self._world is not None:
+            self._refresh_world()
         marker_scale = 2 * self.opts["distance"] * tan(radians(self.opts["fov"] / 2)) / max(1, self.width())
         if len(self._vent_points) and marker_scale != self._last_marker_scale:
             self._draw_vent_rings(marker_scale)
@@ -343,12 +428,13 @@ class TerrainView(GLViewWidget):
         ring = self._vent_points[:, None, :] + radii[:, None, None] * RING_OFFSETS[None, :, :]
         y = np.clip(ring[..., 0], 0, rows - 1)
         x = np.clip(ring[..., 1], 0, cols - 1)
-        row = np.minimum(np.floor(y).astype(np.intp), rows - 2)
-        col = np.minimum(np.floor(x).astype(np.intp), cols - 2)
-        dy, dx = y - row, x - col
+        row = np.clip(np.searchsorted(self._draw_rows, y, side="right") - 1, 0, len(self._draw_rows) - 2)
+        col = np.clip(np.searchsorted(self._draw_cols, x, side="right") - 1, 0, len(self._draw_cols) - 2)
+        dy = (y - self._draw_rows[row]) / (self._draw_rows[row + 1] - self._draw_rows[row])
+        dx = (x - self._draw_cols[col]) / (self._draw_cols[col + 1] - self._draw_cols[col])
 
         # Use the terrain mesh's diagonal when interpolating each ring vertex.
-        heights = self._vertices[:, 2].reshape(self._grid_shape)
+        heights = self._draw_vertices[:, 2].reshape(len(self._draw_rows), len(self._draw_cols))
         a, b = heights[row, col], heights[row, col + 1]
         c, d = heights[row + 1, col], heights[row + 1, col + 1]
         above_diagonal = a + (b - a) * dx + (d - b) * dy
@@ -441,4 +527,4 @@ class TerrainView(GLViewWidget):
             return None
 
         hit_x, hit_y = origin[:2] + distance * direction[:2]
-        return round(hit_y + half_rows), round(hit_x + half_cols)
+        return int(np.clip(round(hit_y + half_rows), 0, rows - 1)), int(np.clip(round(hit_x + half_cols), 0, cols - 1))

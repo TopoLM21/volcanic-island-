@@ -7,7 +7,6 @@ from pathlib import Path
 from secrets import randbelow
 from threading import Event
 
-import numpy as np
 from PySide6.QtCore import QLocale, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QColor, QKeySequence, QPalette, QShortcut, QVector3D
 from PySide6.QtWidgets import (
@@ -30,8 +29,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .model import DEFAULT_CELL_SIZE, GRID_CELL_SIZES, IslandModel
+from .model import DEFAULT_CELL_SIZE, DOMAIN_WIDTH_M, DOMAIN_WIDTHS_M, GRID_CELL_SIZES, MAX_DENSE_GRID_SIZE, IslandModel
 from .persistence import CameraState, ViewState, load_game, save_game
+from .regional import RegionalIsland
 from .view import TerrainView
 from .volcano import EruptionCycle
 
@@ -64,9 +64,11 @@ def _run_step(cycle, cancel, operation, args):
 
 
 class IslandWindow(QMainWindow):
-    def __init__(self, seed: int | None = None, cell_size: int = DEFAULT_CELL_SIZE) -> None:
+    def __init__(
+        self, seed: int | None = None, cell_size: float = DEFAULT_CELL_SIZE, domain_width: int = DOMAIN_WIDTH_M,
+    ) -> None:
         super().__init__()
-        self._load_scenario(randbelow(1_000_000) if seed is None else seed, cell_size)
+        self._load_scenario(randbelow(1_000_000) if seed is None else seed, cell_size, domain_width)
         self.volcanism = True
         self.locale = QLocale("ru_RU")
         self.placing: str | None = None
@@ -122,7 +124,7 @@ class IslandWindow(QMainWindow):
         title.setSpacing(0)
         title.addWidget(QLabel("Вулканический остров", objectName="title"))
         self.scenario_button = QPushButton(self._scenario_caption(), objectName="scenario")
-        self.scenario_button.setToolTip("Выбрать сценарий и шаг сетки")
+        self.scenario_button.setToolTip("Выбрать сценарий, размер карты и шаг сетки")
         self.scenario_button.clicked.connect(self._choose_scenario)
         title.addWidget(self.scenario_button, alignment=Qt.AlignmentFlag.AlignLeft)
         header.addLayout(title)
@@ -133,10 +135,12 @@ class IslandWindow(QMainWindow):
         return header
 
     def _scenario_caption(self) -> str:
-        return f"Сценарий {self.seed}  ·  Сетка {self.model.cell_size:g} м…"
+        km = self.model.domain_width / 1000
+        metres = self.locale.toString(float(self.model.cell_size), 'g', 6)
+        return f"Сценарий {self.seed}  ·  {km:g} × {km:g} км  ·  Сетка {metres} м…"
 
-    def _load_scenario(self, seed: int, cell_size: int) -> None:
-        model = IslandModel.from_cell_size(cell_size, seed=seed)
+    def _load_scenario(self, seed: int, cell_size: float, domain_width: int) -> None:
+        model = IslandModel.from_cell_size(cell_size, seed=seed, domain_width=domain_width)
         cycle = EruptionCycle(model)
         self.seed, self.model, self.cycle = seed, model, cycle
 
@@ -163,16 +167,38 @@ class IslandWindow(QMainWindow):
         shuffle.clicked.connect(randomize_seed)
         seed_row.addWidget(shuffle)
         form.addRow("Номер сценария", seed_row)
+        map_size = QComboBox()
+        map_size.setAccessibleName("Размер карты")
+        for width in DOMAIN_WIDTHS_M:
+            km = width // 1000
+            map_size.addItem(f"{km} × {km} км ({km * km} км²)", width)
+        map_size.setCurrentIndex(map_size.findData(self.model.domain_width))
+        form.addRow("Размер карты", map_size)
         spacing = QComboBox()
         for metres in GRID_CELL_SIZES:
-            spacing.addItem(f"{metres} м", metres)
+            spacing.addItem(f"{self.locale.toString(float(metres), 'g', 6)} м", metres)
         current_spacing = self.model.cell_size if self.model.cell_size in GRID_CELL_SIZES else DEFAULT_CELL_SIZE
-        spacing.setCurrentIndex(spacing.findData(int(current_spacing)))
+        spacing.setCurrentIndex(GRID_CELL_SIZES.index(current_spacing))
         spacing.setAccessibleName("Шаг сетки")
         form.addRow("Шаг сетки", spacing)
         layout.addLayout(form)
-        layout.addWidget(QLabel("Размер карты 10 × 10 км. Мелкая сетка требует больше времени на расчёт.\n"
-                                "При создании острова расчёт начнётся с нуля.", wordWrap=True))
+        grid_info = QLabel(wordWrap=True)
+        grid_info.setMinimumWidth(320)
+        grid_info.setAccessibleName("Детализация расчёта")
+
+        def describe_grid():
+            nodes = round(map_size.currentData() / spacing.currentData()) + 1
+            if nodes > MAX_DENSE_GRID_SIZE:
+                grid_info.setText(f"Лава и эрозия острова рассчитываются с шагом {spacing.currentText()}. "
+                                  "Осадки на удалённом морском дне перемещаются с шагом 50 м.")
+            else:
+                grid_info.setText(f"Шаг расчёта на всей карте — {spacing.currentText()}.")
+
+        map_size.currentIndexChanged.connect(describe_grid)
+        spacing.currentIndexChanged.connect(describe_grid)
+        describe_grid()
+        layout.addWidget(grid_info)
+        layout.addWidget(QLabel("Новый остров начнёт расти с морского дна.", wordWrap=True))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Создать остров")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
@@ -180,7 +206,7 @@ class IslandWindow(QMainWindow):
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         accepted = dialog.exec()
-        chosen_seed, chosen_spacing = seed.value(), spacing.currentData()
+        chosen_seed, chosen_width, chosen_spacing = seed.value(), map_size.currentData(), spacing.currentData()
         dialog.deleteLater()
         if not accepted:
             if running and scenario_id == self._scenario_id:
@@ -190,7 +216,7 @@ class IslandWindow(QMainWindow):
 
         settings = ViewState(water_visible=self.ocean_visible.isChecked(),
                              height_exaggerated=self.exaggerate_height.isChecked())
-        model = IslandModel.from_cell_size(chosen_spacing, seed=chosen_seed)
+        model = IslandModel.from_cell_size(chosen_spacing, seed=chosen_seed, domain_width=chosen_width)
         self._replace_simulation(EruptionCycle(model), settings, None)
 
     def _replace_simulation(self, cycle: EruptionCycle, settings: ViewState, path: Path | None) -> None:
@@ -535,7 +561,7 @@ class IslandWindow(QMainWindow):
     def _snapshot(self) -> EruptionCycle:
         # Completed arrays stay read-only. Vents, clock and random generators
         # get private copies for saving or advancing from the published frame.
-        arrays = {id(a): a for a in vars(self.model).values() if isinstance(a, np.ndarray)}
+        arrays = {id(a): a for a in self.model.snapshot_arrays()}
         return deepcopy(self.cycle, arrays)
 
     def _cancel_step(self) -> None:
@@ -702,18 +728,21 @@ class IslandWindow(QMainWindow):
         selected = self.vent_choice.currentIndex()
         flows = self.cycle.effective_flows if self.volcanism else [0.0] * len(vents)
         if terrain_changed:
-            self.view.set_terrain(
-                model.height, model.vegetation, model.lava, model.rivers, vents,
-                cell_size=model.cell_size, selected_vent=selected, water_contact=model.water_contact,
-                basalt_thickness=model.basalt_thickness, vent_flows=flows,
-                vertical_exaggeration=3.0 if self.exaggerate_height.isChecked() else 1.0,
-            )
+            exaggeration = 3.0 if self.exaggerate_height.isChecked() else 1.0
+            if isinstance(model, RegionalIsland):
+                self.view.set_world(model, vents, selected_vent=selected, vent_flows=flows,
+                                    vertical_exaggeration=exaggeration)
+            else:
+                self.view.set_terrain(
+                    model.height, model.vegetation, model.lava, model.rivers, vents,
+                    cell_size=model.cell_size, selected_vent=selected, water_contact=model.water_contact,
+                    basalt_thickness=model.basalt_thickness, vent_flows=flows, vertical_exaggeration=exaggeration,
+                )
+            self.area_value.setText(f"{self.locale.toString(model.land_area_km2(), 'f', 2)} км²")
+            self.height_value.setText(f"{self.locale.toString(model.max_height(), 'f', 1)} м")
         else:
             self.view.set_vent_markers(vents, selected, flows)
-        area = np.count_nonzero(model.height > 0) * (model.cell_size / 1000) ** 2
         self.age_value.setText(self._time_text(model.years * 365.25 * 24))
-        self.area_value.setText(f"{self.locale.toString(area, 'f', 2)} км²")
-        self.height_value.setText(f"{self.locale.toString(float(model.height.max()), 'f', 1)} м")
         birth = self.cycle.first_land_hours
         history = (
             "Подводная стадия" if birth is None
@@ -726,11 +755,22 @@ class IslandWindow(QMainWindow):
         self._show_activity()
 
 
+def _cell_spacing(text: str) -> float:
+    try:
+        return float(text.replace(",", "."))
+    except ValueError:
+        raise argparse.ArgumentTypeError("введите шаг сетки в метрах") from None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Симулятор вулканического острова")
     parser.add_argument("--seed", type=int, metavar="N", help="номер сценария для повторного запуска")
     parser.add_argument(
-        "--cell-size", type=int, choices=GRID_CELL_SIZES, default=DEFAULT_CELL_SIZE,
+        "--map-size-km", type=int, choices=tuple(width // 1000 for width in DOMAIN_WIDTHS_M),
+        default=DOMAIN_WIDTH_M // 1000, help="сторона квадратной карты в километрах (по умолчанию %(default)s)",
+    )
+    parser.add_argument(
+        "--cell-size", type=_cell_spacing, choices=GRID_CELL_SIZES, default=DEFAULT_CELL_SIZE,
         help=f"шаг сетки в метрах (по умолчанию {DEFAULT_CELL_SIZE})",
     )
     args = parser.parse_args()
@@ -746,6 +786,6 @@ def main() -> int:
     palette.setColor(QPalette.ColorRole.Highlight, QColor("#4f655f"))
     app.setPalette(palette)
     app.setStyleSheet(Path(__file__).with_name("style.qss").read_text(encoding="utf-8"))
-    window = IslandWindow(seed=args.seed, cell_size=args.cell_size)
+    window = IslandWindow(seed=args.seed, cell_size=args.cell_size, domain_width=args.map_size_km * 1000)
     window.show()
     return app.exec()

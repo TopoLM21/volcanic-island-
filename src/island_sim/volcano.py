@@ -5,6 +5,8 @@ from math import ceil, cos, exp, hypot, inf, isfinite, log, radians, sin
 from random import Random
 from typing import Literal
 
+import numpy as np
+
 from .model import MIN_MOBILE_LAVA_M, IslandModel, Vent
 
 
@@ -136,9 +138,9 @@ class EruptionCycle:
 
         # An insulated lobe can keep moving for longer than ten days. Wait
         # for the residual layer to stall before starting geological erosion.
-        while self._hours < target and self.model.lava.any():
+        while self._hours < target and self.model.max_lava() > 0:
             self._cool_step(min(target, self._hours + 240.0))
-            if self.model.lava.max() <= MIN_MOBILE_LAVA_M:
+            if self.model.max_lava() <= MIN_MOBILE_LAVA_M:
                 break
         while self._hours < target and self._lava_could_form_land():
             self._cool_step(target)
@@ -192,7 +194,7 @@ class EruptionCycle:
         self._track_first_land()
 
     def _lava_could_form_land(self) -> bool:
-        return self.first_land_hours is None and (self.model.height + self.model.lava).max() > 0
+        return self.first_land_hours is None and self.model.max_surface_height() > 0
 
     def _weather_repose(self) -> None:
         self.model.step_erosion((self._hours - self._weathered_through) / HOURS_PER_YEAR, advance_clock=False)
@@ -327,8 +329,19 @@ class EruptionCycle:
         rift_x, rift_y = cos(self._rift_azimuth), sin(self._rift_azimuth)
         candidates = []
         weights = []
-        for row in range(max(0, feed.row - reach), min(self.model.size, feed.row + reach + 1)):
-            for col in range(max(0, feed.col - reach), min(self.model.size, feed.col + reach + 1)):
+        # Fracture location is a geological choice over kilometres. Sample
+        # the search area at no finer than 10 m, then use the native grid
+        # for the vent and its subsequent flows.
+        stride = max(1, round(10 / cell_size))
+        # Shift that lattice between events so any native node can host a vent.
+        row_offset = self._random.randrange(stride) if stride > 1 else 0
+        col_offset = self._random.randrange(stride) if stride > 1 else 0
+        rows = range(max(0, feed.row - reach) + row_offset, min(self.model.size, feed.row + reach + 1), stride)
+        cols = range(max(0, feed.col - reach) + col_offset, min(self.model.size, feed.col + reach + 1), stride)
+        heights = self.model.sample_heights(np.asarray(rows), np.asarray(cols))
+        source_height = self.model.sample_heights([feed.row], [feed.col])[0, 0]
+        for i, row in enumerate(rows):
+            for j, col in enumerate(cols):
                 x, y = (col - feed.col) * cell_size, (row - feed.row) * cell_size
                 distance = hypot(x, y)
                 along, across = x * rift_x + y * rift_y, y * rift_x - x * rift_y
@@ -337,7 +350,7 @@ class EruptionCycle:
                     continue
                 if any(hypot(row - vent.row, col - vent.col) * cell_size < 250 for vent in self.model.vents):
                     continue
-                relief = max(0.0, self.model.height[feed.row, feed.col] - self.model.height[row, col])
+                relief = max(0.0, source_height - heights[i, j])
                 weight = exp(-2 * abs(across) / rift_width) * (1 + min(relief / 160, 1.0))
                 candidates.append((row, col))
                 weights.append(weight)
@@ -353,5 +366,5 @@ class EruptionCycle:
         return hypot(first.row - second.row, first.col - second.col) * self.model.cell_size
 
     def _track_first_land(self) -> None:
-        if self.first_land_hours is None and self.model.height.max() > 0:
+        if self.first_land_hours is None and self.model.max_height() > 0:
             self.first_land_hours = self._hours

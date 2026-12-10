@@ -18,6 +18,15 @@ class CheckpointTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / "island.island"
 
+    def read_archive(self):
+        with ZipFile(self.path) as archive:
+            return {name: archive.read(name) for name in archive.namelist()}
+
+    def rewrite_archive(self, contents, header):
+        with ZipFile(self.path, "w") as archive:
+            for name, data in contents.items():
+                archive.writestr(name, json.dumps(header).encode() if name == "metadata.json" else data)
+
     def assert_same_frame(self, first, second):
         for name, field in vars(first.model).items():
             if isinstance(field, np.ndarray):
@@ -86,24 +95,80 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), original)
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 
+    def test_v1_dense_save_keeps_its_original_ten_kilometres(self):
+        original = EruptionCycle(IslandModel(size=31, seed=42))
+        original.advance_to_next_phase()
+        original.advance(1)
+        save_game(self.path, original)
+        contents = self.read_archive()
+        # A v1 file had no width or storage-layout field.
+        header = json.loads(contents["metadata.json"])
+        header["version"] = 1
+        del header["domain_width"], header["layout"]
+        self.rewrite_archive(contents, header)
+        restored, _ = load_game(self.path)
+        self.assertEqual(restored.model.domain_width, 10_000)
+        self.assert_same_frame(original, restored)
+
+    def test_larger_dense_map_retains_its_physical_scale(self):
+        cycle = EruptionCycle(IslandModel.from_cell_size(100, seed=213658, domain_width=20_000))
+        save_game(self.path, cycle)
+        restored, _ = load_game(self.path)
+        self.assertEqual(restored.model.cell_size, 100)
+        self.assertEqual(restored.model.domain_width, 20_000)
+        self.assert_same_frame(cycle, restored)
+
+    def test_regional_checkpoint_resumes_at_fractional_spacing(self):
+        cycle = EruptionCycle(IslandModel.from_cell_size(2.5, seed=213658, domain_width=20_000))
+        cycle.model.add_vent(200, 7500, intensity=48)
+        cycle.advance_to_next_phase()
+        cycle.advance(1 / 60)
+        self.assertEqual(len(cycle.model.patches), 2)
+        save_game(self.path, cycle)
+        twin, _ = load_game(self.path)
+        self.assertEqual(twin.model.size, 8001)
+        self.assertEqual(twin.model.cell_size, 2.5)
+        self.assertEqual(twin.model.domain_width, 20_000)
+        for c in (cycle, twin):
+            c.advance(1 / 60)
+        self.assertEqual(cycle.hours, twin.hours)
+        self.assertEqual(cycle.effective_flows, twin.effective_flows)
+        self.assertEqual(cycle.event_log, twin.event_log)
+        self.assertEqual([p.origin for p in cycle.model.patches], [p.origin for p in twin.model.patches])
+        for a, b in zip([cycle.model.overview, *cycle.model.patches], [twin.model.overview, *twin.model.patches]):
+            for field, value in vars(a).items():
+                if isinstance(value, np.ndarray):
+                    np.testing.assert_array_equal(value, getattr(b, field), err_msg=field)
+
+    def test_corrupt_header_cannot_materialize_a_whole_one_metre_map(self):
+        model = IslandModel.from_cell_size(1, seed=213658, domain_width=20_000)
+        save_game(self.path, EruptionCycle(model))
+        contents = self.read_archive()
+        header = json.loads(contents["metadata.json"])
+        self.assertEqual(header["size"], 20_001)
+        self.assertEqual(len(header["regions"]), 1)
+        # Substitute a claim about a giant patch with no corresponding grid entries.
+        header["regions"].append(dict(header["regions"][0], size=20_001))
+        self.rewrite_archive(contents, header)
+        with patch("island_sim.persistence.IslandModel") as constructor:
+            with self.assertRaises(ValueError):
+                load_game(self.path)
+            constructor.assert_not_called()
+
     def test_unknown_version_wrong_shape_and_invalid_receiver_are_rejected(self):
         save_game(self.path, EruptionCycle(IslandModel(size=21)))
-        with ZipFile(self.path) as archive:
-            contents = {name: archive.read(name) for name in archive.namelist()}
+        contents = self.read_archive()
         for fault in ("version", "grid", "vent"):
             with self.subTest(fault=fault):
                 damaged = dict(contents)
                 header = json.loads(damaged["metadata.json"])
                 if fault == "version":
-                    header["version"] = 2
+                    header["version"] += 1
                 elif fault == "grid":
                     damaged["grids/height.f64"] = damaged["grids/height.f64"][:-8]
                 else:
                     header["cycle"]["automatic"] = [10000]
-                damaged["metadata.json"] = json.dumps(header).encode()
-                with ZipFile(self.path, "w") as archive:
-                    for name, data in damaged.items():
-                        archive.writestr(name, data)
+                self.rewrite_archive(damaged, header)
                 with self.assertRaises(ValueError):
                     load_game(self.path)
 

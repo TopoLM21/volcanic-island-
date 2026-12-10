@@ -1,4 +1,6 @@
 import unittest
+from copy import deepcopy
+from threading import Event
 
 import numpy as np
 
@@ -7,6 +9,26 @@ from island_sim.volcano import EruptionCycle
 
 
 class GridResolutionTests(unittest.TestCase):
+    def test_one_metre_eruption_at_far_map_edge_isolated_from_published_frame(self):
+        island = IslandModel.from_cell_size(1, domain_width=20_000, seed=213658)
+        vent = island.vents[0]
+        island.move_vent(vent, 19_999, 1)
+        cycle = EruptionCycle(island)
+        cycle.advance_to_next_phase()
+        rate = cycle.effective_flows[0]
+        worker = deepcopy(cycle, {id(field): field for field in island.snapshot_arrays()})
+        with worker.model.background_step(Event()):
+            worker.advance(1 / 60)
+        self.assertEqual(island.size, 20_001)
+        self.assertEqual(island.patches, [])
+        self.assertEqual(island.max_lava(), 0)
+        region, = worker.model.patches
+        self.assertEqual(region.cell_size, 1)
+        self.assertEqual(region.origin[0] + region.size, island.size)
+        self.assertLess(region.size, 1000)
+        volume = (region.height - region._initial_seabed + region.lava).sum()
+        self.assertAlmostEqual(volume, rate * 60, places=5)
+
     def test_finer_grids_sample_the_same_ten_kilometre_scenario(self):
         coarse = IslandModel.from_cell_size(100, seed=73)
         self.assertIn(10, GRID_CELL_SIZES)
@@ -15,12 +37,45 @@ class GridResolutionTests(unittest.TestCase):
                 island = IslandModel.from_cell_size(spacing, seed=73)
                 self.assertEqual(island.cell_size, spacing)
                 self.assertEqual((island.size - 1) * spacing, 10_000)
-                stride = 100 // spacing
-                np.testing.assert_allclose(island.height[::stride, ::stride], coarse.height)
+                samples = np.arange(coarse.size) * round(100 / spacing)
+                np.testing.assert_allclose(island.sample_heights(samples, samples), coarse.height)
                 self.assertEqual(island.vents[0].row * spacing, 5000)
                 self.assertEqual(island.vents[0].col * spacing, 5000)
         with self.assertRaises(ValueError):
             IslandModel.from_cell_size(0)
+
+    def test_one_metre_fissure_can_open_in_outer_part_of_wide_map(self):
+        world = IslandModel.from_cell_size(1, domain_width=20_000, seed=213658)
+        feed = world.vents[0]
+        world.move_vent(feed, 100, 19_900)
+        cycle = EruptionCycle(world)
+        cycle._open_fissure(feed)
+        side = world.vents[-1]
+        distance = np.hypot(side.row - feed.row, side.col - feed.col)
+        self.assertGreaterEqual(distance, 300)
+        self.assertLessEqual(distance, 1800)
+        self.assertEqual(cycle.event_log[-1].vent, (side.row, side.col))
+        self.assertEqual(world.patches, [])
+
+    def test_wide_map_extends_original_seabed_and_uses_global_coordinates(self):
+        small = IslandModel.from_cell_size(100, seed=213658)
+        wide = IslandModel.from_cell_size(100, seed=213658, domain_width=20_000)
+        self.assertEqual(wide.size, 201)
+        self.assertEqual(wide.cell_size, 100)
+        self.assertEqual((wide.vents[0].row, wide.vents[0].col), (100, 100))
+        fields = ("height", "_marine_sediment", "_tube_potential", "_rainfall", "_fluvial_erodibility")
+        for name in fields:
+            np.testing.assert_array_equal(getattr(wide, name)[50:151, 50:151], getattr(small, name))
+        # At the edge of the larger map, a fine patch and arbitrary samples
+        # from the same fine grid must agree with the whole map at shared nodes.
+        tile = IslandModel(size=201, seed=213658, domain_width=20_000,
+                           cell_size=2.5, origin=(0, 7800))
+        rows = np.array([0, 40, 160])
+        cols = np.array([7800, 7880, 8000])
+        samples = IslandModel.sample_geography(rows, cols, seed=213658, domain_width=20_000, cell_size=2.5)
+        for name in fields:
+            np.testing.assert_array_equal(samples[name], getattr(tile, name)[np.ix_(rows, cols - 7800)])
+            np.testing.assert_allclose(samples[name], getattr(wide, name)[np.ix_(rows // 40, cols // 40)])
 
     def test_one_minute_on_ten_metre_grid_conserves_effused_volume(self):
         island = IslandModel.from_cell_size(10)
