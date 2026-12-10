@@ -113,7 +113,8 @@ class IslandModelTests(unittest.TestCase):
 
         self.assertLess(island.height[3, 3], before[3, 3])
         self.assertEqual(island.height[5, 5], before[5, 5])
-        self.assertEqual(island.height[3, 4], before[3, 4])
+        # Waves undercut the toe of even the tall coastal cliff.
+        self.assertLess(island.height[3, 4], before[3, 4])
         self.assertGreater(island.height[2, 3], before[2, 3])
         self.assertLess(island.height[2, 3], 0.0)
         self.assertGreater(island.coastal_sediment_export_m3, 0.0)

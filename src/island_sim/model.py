@@ -15,6 +15,7 @@ import numpy as np
 DOMAIN_WIDTH_M = 10_000
 GRID_CELL_SIZES = (100, 50, 25, 10)
 DEFAULT_CELL_SIZE = 50
+MIN_MOBILE_LAVA_M = 0.075
 
 
 @dataclass
@@ -29,10 +30,11 @@ class Vent:
 
 @dataclass(frozen=True)
 class _Fissure:
-    # Positions along strike, with bilinear weights for the adjacent cells.
+    # Each sample along strike shares up to four grid cells with its neighbors.
     distance: np.ndarray
     center_cells: np.ndarray
     cells: np.ndarray
+    corners: np.ndarray
     weights: np.ndarray
     supply: float
 
@@ -48,6 +50,7 @@ class _EffusionFootprint:
     rim: tuple[np.ndarray, np.ndarray]
     rim_bias: np.ndarray
     overflow_lobes: np.ndarray
+    upstream: list[np.ndarray]
     branches: list[_Fissure]
     throat_heat: np.ndarray
     fracture: float
@@ -252,26 +255,55 @@ class IslandModel:
         cells = np.array([base, base + 1, base + self.size, base + self.size + 1])
         weights = np.array([(1 - dx) * (1 - dy), dx * (1 - dy), (1 - dx) * dy, dx * dy])
         centers = np.rint(row).astype(np.intp) * self.size + np.rint(col).astype(np.intp)
-        return _Fissure(distance, centers, cells, weights, supply)
+        destinations, corners = np.unique(cells, return_inverse=True)
+        return _Fissure(distance, centers, destinations, corners.reshape(cells.shape), weights, supply)
 
-    def _feed_fissures(self, branches: list[_Fissure], volume_depth: float) -> None:
-        """Advance breakouts along connected lava, discharging most near the open tips."""
+    def _feed_fissures(self, branches: list[_Fissure], volume_depth: float) -> float:
+        """Feed connected breakouts by gravity; return unused discharge to the vent."""
         total_supply = sum(branch.supply for branch in branches)
+        retained = 0.0
         for branch in branches:
-            cells = branch.center_cells
-            buildup = (
-                self.height.flat[cells] - self._initial_seabed.flat[cells]
-                - self._marine_displacement.flat[cells] + self.lava.flat[cells]
-            )
-            bare = np.flatnonzero(buildup < 1.5)
-            # The first thin or uncovered part stops the conduit. Lava enters
-            # its immediate front, and can then spread downhill by surface flow.
-            tip = branch.distance[bare[0]] if bare.size else branch.distance[-1]
-            active = branch.distance <= tip
-            weights = np.exp((branch.distance[active] - tip) / 115.0)
-            thickness = volume_depth * (branch.supply / total_supply) * weights / weights.sum()
-            destination = np.unravel_index(branch.cells[:, active], self.lava.shape)
-            np.add.at(self.lava, destination, branch.weights[:, active] * thickness)
+            supply = volume_depth * (branch.supply / total_supply)
+            centers = branch.center_cells
+            buildup = (self.height.flat[centers] + self.lava.flat[centers]
+                       - self._initial_seabed.flat[centers] - self._marine_displacement.flat[centers])
+            channel_depth = 1.5
+            bare = np.flatnonzero(buildup < channel_depth)
+            # The first uncovered sample can receive lava at the advancing toe.
+            end = int(bare[0]) + 1 if bare.size else len(centers)
+            if end == 1:
+                retained += supply  # The fracture has not advanced out of the mouth.
+                continue
+            surface = self.height.flat[branch.cells] + self.lava.flat[branch.cells]
+            distance = branch.distance[:end]
+            corners = branch.corners[:, :end]
+            weights = branch.weights[:, :end]
+            profile = (surface[corners] * weights).sum(axis=0)
+
+            # The hydraulic head starts at the vent's liquid surface and loses
+            # 1.5 m/km along the conduit. A shallow roof can sustain only a
+            # channel depth of pressure above a low section farther down-flank.
+            loss = 0.0015 * distance
+            head = profile + channel_depth + loss
+            head[0] = profile[0]
+            head = np.minimum.accumulate(head) - loss
+            sill = np.flatnonzero(profile > head)
+            if sill.size:
+                end = int(sill[0])  # The first sill and everything beyond it are closed.
+                distance, head = distance[:end], head[:end]
+                corners, weights = corners[:, :end], weights[:, :end]
+
+            outlet = np.exp((distance - distance[-1]) / 115.0)
+            portions = weights * (outlet * (supply / outlet.sum()))
+            requested = np.bincount(corners.ravel(), weights=portions.ravel(), minlength=surface.size)
+            # Several samples (and branches) feed the same cell. Apply its head
+            # ceiling to their combined deposit, including its current liquid.
+            ceiling = np.full_like(surface, np.inf)
+            np.minimum.at(ceiling, corners, np.where(weights > 0, head, np.inf))
+            received = np.minimum(requested, np.maximum(ceiling - surface, 0.0))
+            self.lava.flat[branch.cells] += received
+            retained += (requested - received).sum()
+        return retained
 
     @staticmethod
     def _nonnegative(value: float, name: str) -> float:
@@ -341,12 +373,7 @@ class IslandModel:
             self.years += hours / (365.25 * 24)
             return
 
-        # After ten days even the thickest flow is nearly solid. Integrate the
-        # remaining cooling in place so long pauses need no hourly loop.
-        moving_hours = min(hours, 240.0)
-        self._advance_lava(moving_hours, ())
-        if hours > moving_hours:
-            self._cool_lava(hours - moving_hours)
+        self._advance_lava(hours, ())
         self.years += hours / (365.25 * 24)
 
     def _source_footprint(self, vent: Vent, intensity: float, step_hours: float) -> _EffusionFootprint:
@@ -399,12 +426,52 @@ class IslandModel:
         heat = 0.92 * resolution * intensity / (intensity + 22.0)
         center = (vent.row - row_start, vent.col - col_start)
         near_vent = radius <= float(np.clip(self.cell_size, 170.0, 320.0))
+        # For every cell on the apron, precompute a continuous grid path back
+        # to the throat. Successive lookups cover 1, 2, 4, ... grid edges.
+        dy, dx = np.broadcast_arrays(rows[:, None], cols)
+        steps = np.maximum(np.abs(dy), np.abs(dx))
+        span = np.maximum(steps, 1)
+        parent_y = dy + center[0] - np.rint(dy / span).astype(np.intp)
+        parent_x = dx + center[1] - np.rint(dx / span).astype(np.intp)
+        parent = (parent_y * radius.shape[1] + parent_x).ravel()
+        upstream = []
+        for _ in range(int(steps.max()).bit_length()):
+            upstream.append(parent)
+            parent = parent[parent]
         pressure = intensity / (intensity + 75.0)
         fracture = float(np.clip((pressure - 0.47) / 0.37, 0, 1))
         return _EffusionFootprint(
             patch, center, near_vent, thickness, mouth / mouth.sum(), apron / apron.sum(),
-            rim, rim_bias, np.asarray(lobes), branches, heat * throat, fracture,
+            rim, rim_bias, np.asarray(lobes), upstream, branches, heat * throat, fracture,
         )
+
+    def _feed_vent(self, footprint: _EffusionFootprint, volume_depth: float, spill: float) -> None:
+        lava = self.lava[footprint.patch]
+        surface = self.height[footprint.patch] + lava
+        # Pond level after this increment of effusion. A high wall can isolate
+        # lower ground on the far side, even if its endpoints lie below the pond.
+        head = surface[footprint.center] + volume_depth * footprint.mouth[footprint.center]
+        connected = (surface <= head).ravel()
+        for parent in footprint.upstream:
+            connected &= connected[parent]
+        connected = connected.reshape(surface.shape)
+        room = np.where(connected, np.maximum(head - surface, 0.0), 0.0)
+
+        open_lips = connected[footprint.rim]
+        if spill > 0 and np.any(open_lips):
+            lip = np.argmin(np.where(open_lips, surface[footprint.rim] + footprint.rim_bias, np.inf))
+            lobe = 0.14 * footprint.apron + 0.86 * footprint.overflow_lobes[lip]
+            overflow = np.minimum(spill * volume_depth * lobe, room)
+            lava += overflow
+            room -= overflow
+            volume_depth -= overflow.sum()
+
+        mouth = footprint.mouth * connected
+        emitted = np.minimum((volume_depth / mouth.sum()) * mouth, room)
+        lava += emitted
+        # If the apron is closed, the rest raises the lava lake at the actual
+        # source. The surface solver can overtop the rim once it fills.
+        lava[footprint.center] += max(0.0, volume_depth - emitted.sum())
 
     def _advance_lava(self, hours: float, sources: Sequence[tuple[Vent, float]]) -> None:
         if not sources and not np.any(self.lava):
@@ -412,7 +479,7 @@ class IslandModel:
             return
 
         # Resolve the fastest flows with smaller steps when cells are smaller.
-        steps = ceil(hours / min(1.0, self.cell_size / 200.0))
+        steps = ceil(hours / min(1.0, self.cell_size / 320.0))
         step_hours = hours / steps
         footprints = [self._source_footprint(vent, rate, step_hours) for vent, rate in sources]
 
@@ -425,7 +492,7 @@ class IslandModel:
                 window = self._lava_window(footprints, min(12, steps - step))
             if vent_heat is not None:
                 vent_heat[window] = 0
-            elif self.lava[window].max() <= 0.12:
+            elif self.lava[window].max() <= MIN_MOBILE_LAVA_M:
                 # The residual layer is below the mobile thickness everywhere.
                 self._cool_lava((steps - step) * step_hours, patch=window)
                 break
@@ -449,18 +516,21 @@ class IslandModel:
                 overflow = max(0.0, 1.0 - depth / pond_depth)
                 pond = emerged * developed * overflow
                 spill = 0.96 * pond
-                lip = np.argmin(ground[footprint.rim] + self.lava[patch][footprint.rim] + footprint.rim_bias)
-                overflow_lobe = 0.14 * footprint.apron + 0.86 * footprint.overflow_lobes[lip]
-                vent_supply = (1 - spill) * footprint.mouth + spill * overflow_lobe
                 # Weak pulses feed the local vent. Opening distant fractures
                 # needs a stronger supply from the reservoir.
                 fissure_share = footprint.fracture * (0.06 + 0.60 * emerged * developed)
-                self.lava[patch] += footprint.thickness * (1 - fissure_share) * vent_supply
+                local_supply = footprint.thickness * (1 - fissure_share)
                 if fissure_share:
-                    self._feed_fissures(footprint.branches, footprint.thickness * fissure_share)
+                    local_supply += self._feed_fissures(footprint.branches, footprint.thickness * fissure_share)
+                self._feed_vent(footprint, local_supply, spill)
                 np.maximum(vent_heat[patch], pond * footprint.throat_heat, out=vent_heat[patch])
-            self._move_lava(step_hours, window)
-            self._cool_lava(step_hours, vent_heat, window)
+            channel_depth_factor = self._move_lava(step_hours, window)
+            if not footprints and channel_depth_factor is None:
+                # Freezing changes the liquid fraction but leaves the free
+                # surface at the same level. A stalled flow cannot restart.
+                self._cool_lava((steps - step) * step_hours, patch=window)
+                break
+            self._cool_lava(step_hours, vent_heat, window, channel_depth_factor)
 
     def _lava_window(self, footprints: list[_EffusionFootprint], halo: int) -> tuple[slice, slice]:
         active = (self.lava > 0) | (self.water_contact > 0)
@@ -475,7 +545,10 @@ class IslandModel:
             bounds.append(slice(max(0, indices[0] - halo), min(self.size, indices[-1] + halo + 1)))
         return bounds[0], bounds[1]
 
-    def _cool_lava(self, hours: float, vent_heat: np.ndarray | None = None, patch=np.s_[:, :]) -> None:
+    def _cool_lava(
+        self, hours: float, vent_heat: np.ndarray | None = None, patch=np.s_[:, :],
+        channel_depth_factor: np.ndarray | None = None,
+    ) -> None:
         lava = self.lava[patch]
         height = self.height[patch]
         water_depth = np.maximum(-height, 0)
@@ -483,13 +556,12 @@ class IslandModel:
         immersed = np.divide(
             submerged_lava, lava, out=np.zeros_like(lava), where=lava > 0
         )
-        # Water increases the local cooling rate up to fivefold. Partial
-        # immersion changes the rate smoothly as the flow emerges.
-        # A shallow, exposed toe crusts quickly. Cooling time grows with
-        # thickness squared before reaching the effective deep-flow timescale.
-        depth_sq = lava**2
-        dry_cooling_hours = 0.6 + 30.0 * depth_sq / (depth_sq + 1.9**2)
-        cooling_rate = (1.0 + 4.0 * immersed) / dry_cooling_hours
+        # An exposed toe crusts in hours; the insulated moving core of
+        # a thick basalt lobe remains mobile for days. Water contact
+        # quenches the immersed fraction, up to ten times the dry rate.
+        depth_sq = lava**2 if channel_depth_factor is None else (lava * channel_depth_factor)**2
+        dry_cooling_hours = 1.6 + 65.0 * depth_sq / (depth_sq + 1.35**2)
+        cooling_rate = (1.0 + 9.0 * immersed) / dry_cooling_hours
         # Successive flows can reuse insulated paths along the flank. A tube
         # needs a cooled basalt cover before it can extend a later flow.
         basalt_cover = np.clip((height - self._initial_seabed[patch] - self._marine_displacement[patch]) / 18.0, 0, 1)
@@ -524,22 +596,23 @@ class IslandModel:
         # e-fold. Buried material still contributes to the terrain elevation.
         self._marine_sediment[patch] *= np.exp(-thickness / 0.5)
 
-    def _move_lava(self, hours: float, patch=np.s_[:, :]) -> None:
-        # Thick channels keep heat and travel farther in the same time.
+    def _move_lava(self, hours: float, patch=np.s_[:, :]) -> np.ndarray | None:
+        """Route mobile basalt downhill and estimate the depth in active channels."""
+        # Thick channels remain mobile under an insulating crust. Submarine
+        # lobes advance more slowly as their quenched shells build up.
         lava = self.lava[patch]
-        speed = 90.0 + 200.0 * lava / (lava + 4.0)
-        mobility = -np.expm1(-hours * speed / self.cell_size)
         surface = self.height[patch] + lava
-        outgoing = np.zeros_like(surface)
+        exposed = np.clip((surface + 6.0) / 8.0, 0, 1)
+        speed = (85.0 + 35.0 * exposed) + (185.0 + 215.0 * exposed) * lava / (lava + 1.8)
+        mobility = -np.expm1(-hours * speed / self.cell_size)
         steepest = np.zeros_like(surface)
         weights = np.zeros_like(surface)
         transfers = []
         for source, destination, distance in self._neighbors:
-            drop = surface[source] - surface[destination] - 0.008 * self.cell_size * distance
+            drop = surface[source] - surface[destination] - 0.004 * self.cell_size * distance
             demand = np.maximum(drop, 0) / distance
-            outgoing[source] += demand
             np.maximum(steepest[source], demand, out=steepest[source])
-            weight = demand * demand * demand
+            weight = demand**4
             weights[source] += weight
             transfers.append(weight)
 
@@ -547,13 +620,34 @@ class IslandModel:
         # subtracted and added exactly once, including flows along the boundary.
         # The basal yield stress leaves a stationary skin. Thin fronts stall
         # on gentle grades; mobile lava preferentially follows steeper routes.
-        yield_depth = np.maximum(0.12, 0.025 / np.maximum(steepest / self.cell_size, 0.008))
+        slope = steepest / self.cell_size
+        yield_depth = np.maximum(MIN_MOBILE_LAVA_M, (0.020 - 0.010 * exposed) / np.maximum(slope, 0.004))
         mobile = np.maximum(lava - yield_depth, 0)
-        budget = mobility * np.minimum(mobile, 0.25 * outgoing)
+        budget = mobility * np.minimum(mobile, 0.50 * steepest)
+        if not np.any(budget):
+            return None
         fraction = np.divide(budget, weights, out=np.zeros_like(weights), where=weights > 0)
-        lava -= budget
-        for (source, destination, _), weight in zip(self._neighbors, transfers):
-            lava[destination] += weight * fraction[source]
+        incoming = np.zeros_like(surface)
+        source_head = np.zeros_like(surface)
+        for (source, destination, _), flux in zip(self._neighbors, transfers):
+            flux *= fraction[source]
+            incoming[destination] += flux
+            head = np.where(flux > 0, surface[source] - surface[destination], 0.0)
+            np.maximum(source_head[destination], head, out=source_head[destination])
+        # A depression can receive from eight directions in the same substep.
+        # Limit their combined fill to the available head; keep the excess upstream.
+        scale = np.divide(0.50 * source_head, incoming, out=np.ones_like(incoming), where=incoming > 0)
+        np.minimum(scale, 1, out=scale)
+        for (source, destination, _), flux in zip(self._neighbors, transfers):
+            flux *= scale[destination]
+            lava[source] -= flux
+            lava[destination] += flux
+        # Above a ~4° grade, moving lava can drain into narrow channels.
+        # Its hot core is deeper than the grid-averaged layer. A pond or a
+        # submarine toe cools at its resolved depth. No extra mass is added.
+        mobile_share = np.divide(mobile, mobile + yield_depth)
+        steep_grade = np.maximum(slope - 0.07, 0.0)
+        return 1.0 + 3.0 * exposed * mobile_share * steep_grade / (steep_grade + 0.09)
 
     def step_erosion(self, years: float = 500.0, *, advance_clock: bool = True) -> None:
         """Apply geological changes, optionally to time already counted by the caller."""
@@ -565,42 +659,35 @@ class IslandModel:
         self.lava.fill(0)
         self.water_contact.fill(0)
         stable_years = 1000.0 * min(1.0, self.cell_size / 100.0)
-        steps = max(1, min(120, ceil(years / stable_years)))
-        millennia = years / (1000.0 * steps)
+        steps = max(1, ceil(years / stable_years))
+        millennia = years / steps / 1000.0
         width_factor = 100.0 / self.cell_size
-        for _ in range(steps):
+        while steps:
             self._check_cancelled()
-            if np.any(self.height > 0):
+            has_land = np.any(self.height > 0)
+            if not has_land and steps > 120:
+                # Once the last land is drowned, only bounded marine transport
+                # remains. Take larger increments without skipping coast retreat.
+                millennia *= steps / 120
+                steps = 120
+            steps -= 1
+            if has_land:
                 previous_height = self.height.copy()
                 drainage = self._river_network()
                 channel_flow = np.maximum(width_factor * drainage.runoff - 3.0, 0.0)
                 stream_power = drainage.slope**0.75 * np.sqrt(channel_flow / 35.0)
                 incision = 85.0 * millennia * self._fluvial_erodibility * stream_power
                 incision = np.minimum(incision, 0.42 * drainage.slope * self.cell_size)
-                exposed_rock = np.clip(self.height / 32.0, 0, 1)
-                weathering = 5.0 * millennia * exposed_rock * (1 - 0.5 * self.vegetation)
-                detached = np.minimum(incision + weathering, np.maximum(self.height, 0))
+                # Channels incise their beds. Interfluves supply debris by
+                # weathering and downslope movement rather than being scraped
+                # off at a common rate set by elevation above sea level.
+                detached = np.minimum(incision, np.maximum(self.height, 0))
                 detached[drainage.pond_depth > 0.05] = 0
                 self._transport_river_sediment(drainage, detached, millennia)
             else:
                 drainage = None
 
-            # Only use south and east pairs here so each edge is handled once.
-            spreading = -expm1(-0.14 * millennia * (100.0 / self.cell_size)**2) / 8
-            incoming = np.zeros_like(self.height)
-            outgoing = np.zeros_like(self.height)
-            for source, destination, _ in self._neighbors[:2]:
-                above_water = (self.height[source] > 0) | (self.height[destination] > 0)
-                transport = spreading * (self.height[source] - self.height[destination])
-                transport *= above_water
-                incoming[destination] += np.maximum(transport, 0)
-                outgoing[source] += np.maximum(transport, 0)
-                incoming[source] += np.maximum(-transport, 0)
-                outgoing[destination] += np.maximum(-transport, 0)
-            self.height += incoming - outgoing
-            loose_change = incoming - np.minimum(outgoing, self._marine_sediment)
-            self._marine_sediment += loose_change
-            self._marine_displacement += loose_change
+            self._erode_hillslopes(millennia)
             ocean = self._ocean_mask()
             wave_exposure = self._abrade_coast(millennia, ocean)
             self._redistribute_seafloor(millennia, ocean)
@@ -614,6 +701,52 @@ class IslandModel:
         self.rivers[ponded] = 0
         if advance_clock:
             self.years += years
+
+    def _slope_edges(self):
+        # Unique face and diagonal pairs of the isotropic nine-point Laplacian.
+        for index in (0, 1, 6, 7):
+            source, destination, distance = self._neighbors[index]
+            yield source, destination, distance, (2 / 3 if index < 2 else 1 / 6)
+
+    def _erode_hillslopes(self, millennia: float) -> None:
+        """Creep and gravitational failure, transferring debris to the foot of a slope."""
+        land = self.height > 0
+        if not land.any():
+            return
+        rows = np.flatnonzero(land.any(axis=1))
+        cols = np.flatnonzero(land.any(axis=0))
+        area = np.s_[max(0, rows[0] - 1):rows[-1] + 2, max(0, cols[0] - 1):cols[-1] + 2]
+        height = self.height[area]
+        sediment = self._marine_sediment[area]
+        cover = -np.expm1(-sediment / 0.65)
+        incoming = np.zeros_like(height)
+        outgoing = np.zeros_like(height)
+        years = 1000 * millennia
+        failure = -expm1(-years / 80.0)
+        for source, destination, distance, weight in self._slope_edges():
+            drop = height[source] - height[destination]
+            donor_cover = np.where(drop > 0, cover[source], cover[destination])
+            # Effective creep diffusivity (m²/year) includes the supply from
+            # slow bedrock weathering. Loose colluvium moves more readily.
+            diffusivity = 0.025 + 0.045 * donor_cover
+            creep = -np.expm1(-6 * diffusivity * years / self.cell_size**2) / 6
+            # Failure moves only relief in excess of the limiting grade.
+            # Loose debris approaches 31°, coherent basalt can sustain 40°.
+            critical = (0.84 - 0.24 * donor_cover) * distance * self.cell_size
+            excess = np.maximum(np.abs(drop) - critical, 0)
+            moved = weight * (creep * np.abs(drop) + (1 / 6 - creep) * failure * excess)
+            moved *= np.maximum(height[source], height[destination]) > 0
+            positive = np.where(drop > 0, moved, 0)
+            negative = moved - positive
+            incoming[destination] += positive
+            outgoing[source] += positive
+            incoming[source] += negative
+            outgoing[destination] += negative
+
+        height += incoming - outgoing
+        loose_change = incoming - np.minimum(outgoing, sediment)
+        sediment += loose_change
+        self._marine_displacement[area] += loose_change
 
     def _channel_cover(self, runoff: np.ndarray) -> np.ndarray:
         # Small rills need both specific discharge and a minimum catchment
@@ -664,6 +797,8 @@ class IslandModel:
         ponded = drainage.pond_depth > 0.05
         settling[ponded] = 1.0
         room[ponded] = drainage.pond_depth[ponded]
+        floodplain_bed = np.where(drainage.ocean, 0.0, self.height - detached)
+        room = np.minimum(room, self._alluvial_room(floodplain_bed))
         settling, room = settling.ravel(), room.ravel()
 
         # All cells have the same area. A load can travel as equivalent depth
@@ -685,11 +820,9 @@ class IslandModel:
         remaining = load.reshape(detached.shape)
         mouth_load = np.where(drainage.ocean, remaining, 0.0)
         offshore_export = self._settle_at_mouths(mouth_load, drainage.ocean, deposits)
-        inland = remaining - mouth_load
-        interior = np.s_[1:-1, 1:-1]
-        deposits[interior] += inland[interior]
-        inland[interior] = 0
-        boundary_export = float(inland.sum())
+        # Every interior cell has a route to a spillway or the sea. The only
+        # inland cells left holding a load are outlets on the map boundary.
+        boundary_export = float(remaining[~drainage.ocean].sum())
 
         # Remobilise loose cover first; fresh deposits can later be moved
         # again by rivers or marine currents without being counted as basalt.
@@ -702,6 +835,13 @@ class IslandModel:
         self.river_deposited_m3 += float(deposits.sum()) * area
         self.river_exported_m3 += (offshore_export + boundary_export) * area
 
+    def _alluvial_room(self, bed: np.ndarray) -> np.ndarray:
+        """Available fill under a 4% fan grade above the neighbouring beds."""
+        ceiling = np.full_like(bed, np.inf)
+        for source, neighbor, distance in self._neighbors:
+            np.minimum(ceiling[source], bed[neighbor] + 0.04 * self.cell_size * distance, out=ceiling[source])
+        return np.maximum(ceiling - bed, 0.0)
+
     def _settle_at_mouths(self, mouth_load: np.ndarray, ocean: np.ndarray, deposits: np.ndarray) -> float:
         """Spread the settling fraction across ~150 m of connected receiving water."""
         rows, cols = np.nonzero(mouth_load)
@@ -709,15 +849,16 @@ class IslandModel:
             return 0.0
 
         hops = ceil(150.0 / self.cell_size)
-        region = np.s_[max(0, rows.min() - hops):rows.max() + hops + 1,
-                       max(0, cols.min() - hops):cols.max() + hops + 1]
+        halo = hops + 1  # Include the beds supporting the outer edge of the fan.
+        region = np.s_[max(0, rows.min() - halo):rows.max() + halo + 1,
+                       max(0, cols.min() - halo):cols.max() + halo + 1]
         bed = self.height[region]
         water = ocean[region]
         load = 0.65 * mouth_load[region]
         offshore = float(mouth_load.sum()) * 0.35
         # Flood-borne sand can build a low emergent mouth bar. The ~1 m
         # freeboard allows the next flood to enter the sea farther seaward.
-        room = 0.65 * np.maximum(-bed, 0) + 1.0
+        room = np.minimum(0.65 * np.maximum(-bed, 0) + 1.0, self._alluvial_room(bed))
         neighbor_weights = []
         outgoing = np.zeros_like(bed)
         for source, destination, _ in self._neighbors[:4]:
@@ -745,44 +886,63 @@ class IslandModel:
         return offshore + float(load.sum())
 
     def _abrade_coast(self, millennia: float, ocean: np.ndarray | None = None) -> np.ndarray | None:
-        height = self.height
-        wave_band = (height > 0) & (height < 20)
-        if not np.any(wave_band):
-            return
-
+        wave_base = 3.0
+        # Only cells above the shallow wave-cut platform and their immediate
+        # neighbors can supply or receive wave-worked debris in this step.
+        wave_band = self.height > -wave_base
+        if not wave_band.any():
+            return None
+        rows = np.flatnonzero(wave_band.any(axis=1))
+        cols = np.flatnonzero(wave_band.any(axis=0))
+        area = np.s_[max(0, rows[0] - 1):rows[-1] + 2, max(0, cols[0] - 1):cols[-1] + 2]
+        height = self.height[area]
+        land = height > 0
         if ocean is None:
             ocean = self._ocean_mask()
-        wet_neighbors = np.zeros(height.shape, dtype=np.uint8)
-        wave_exposure = np.zeros_like(height)
-        # From the ocean toward each shore face (south, east, north, west neighbor).
-        incidence = (-self._wind_y, -self._wind_x, self._wind_y, self._wind_x)
-        for (source, destination, _), facing in zip(self._neighbors[:4], incidence):
-            water = ocean[destination]
-            wet_neighbors[source] += water
-            # Background swell reaches the lee. Directly facing shores also
-            # receive the prevailing wind-driven waves.
+        ocean = ocean[area]
+        sediment = self._marine_sediment[area]
+        displacement = self._marine_displacement[area]
+        basalt = np.maximum(height - self._initial_seabed[area] - displacement, 0.0)
+        wet_weight = np.zeros_like(height)
+        exposure = np.zeros_like(self.height)
+        wave_exposure = exposure[area]
+        # Short-crested swell reaches both cardinal and oblique shore faces.
+        # Give diagonals a smaller share of the wave front.
+        directions = ((1, 0), (0, 1), (-1, 0), (0, -1), (-1, -1), (-1, 1), (1, -1), (1, 1))
+        for (source, destination, distance), (row, col) in zip(self._neighbors, directions):
+            weight = 0.6 if distance == 1 else 0.2
+            facing = -(self._wind_y * row + self._wind_x * col) / distance
+            water = weight * ocean[destination]
+            wet_weight[source] += water
             wave_exposure[source] += water * (0.4 + 1.6 * max(0.0, facing))
-        exposure = np.where(wave_band, 1 - height / 20, 0) * wave_exposure
-        # The surf can plane an exposed shoal down to sea level. Limit the
-        # removal to the thickness of rock actually standing above that level.
-        erodible = np.minimum(np.maximum(height, 0), self.basalt_thickness + self._marine_sediment)
-        removed = np.minimum(millennia * exposure, erodible)
-        shares = np.divide(
-            removed, wet_neighbors, out=np.zeros_like(removed), where=wet_neighbors > 0
-        )
-        deposits = np.zeros_like(height)
-        for source, destination, _ in self._neighbors[:4]:
-            deposits[destination] += shares[source] * ocean[destination]
 
-        # Shallow neighbors accept sediment up to half of their current depth.
-        # Excess sediment is counted as offshore export.
-        retained = np.minimum(deposits, 0.50 * np.maximum(-height, 0))
+        # A retreat distance is a fraction of a coastal cell. Removing that
+        # fraction of the cliff prism represents both undercutting and collapse.
+        # Work down to a shallow wave-cut bench so the surf can cross datum.
+        # Sheltered loose beaches can still build and revegetate between storms.
+        retreat = 18.0 * millennia / self.cell_size
+        # Waves keep scouring the top of a drowned basalt ledge toward
+        # wave base. Without this, channels cut to datum leave an immutable
+        # pavement exactly at zero after the last dry cells disappear.
+        shoal_loss = np.minimum(np.maximum(height + wave_base, 0) * -expm1(-0.010 * millennia), basalt)
+        removed = np.where(land, (height + wave_base) * -np.expm1(-retreat * wave_exposure),
+                           np.where(ocean, shoal_loss, 0))
+        removed = np.minimum(removed, basalt + sediment)
+        shares = np.divide(removed, wet_weight, out=np.zeros_like(removed), where=wet_weight > 0)
+        deposits = np.zeros_like(height)
+        for source, destination, distance in self._neighbors:
+            weight = 0.6 if distance == 1 else 0.2
+            deposits[destination] += weight * shares[source] * ocean[destination]
+
+        # Swell carries fines off the shoreface. Coarser debris can accumulate
+        # on the adjacent submerged platform, up to its available water depth.
+        retained = np.minimum(0.45 * deposits, 0.50 * np.maximum(-height, 0))
         height += retained - removed
-        loose_change = retained - np.minimum(removed, self._marine_sediment)
-        self._marine_sediment += loose_change
-        self._marine_displacement += loose_change
-        self.coastal_sediment_export_m3 += float((deposits - retained).sum()) * self.cell_size**2
-        return wave_exposure
+        loose_change = retained - np.minimum(removed, sediment)
+        sediment += loose_change
+        displacement += loose_change
+        self.coastal_sediment_export_m3 += float(removed.sum() - retained.sum()) * self.cell_size**2
+        return exposure
 
     def _redistribute_seafloor(self, millennia: float, ocean: np.ndarray) -> None:
         """Move loose sediment downhill on the bottom connected to the ocean."""
@@ -793,17 +953,17 @@ class IslandModel:
         outgoing = np.zeros_like(height)
         transfers = []
         time_per_area = 1000.0 * millennia / self.cell_size**2
-        for source, destination, _ in self._neighbors[:2]:
+        for source, destination, _, weight in self._slope_edges():
             wet_edge = ocean[source] & ocean[destination]
             mean_depth = -0.5 * (height[source] + height[destination])
             mean_depth = np.maximum(mean_depth, 0.0)
             # Effective diffusivity in m²/year. Surface waves dominate shallow
             # water, with a much weaker contribution from bottom stirring.
             diffusivity = 0.45 * np.exp(-mean_depth / 42.0) + 0.012 * np.exp(-mean_depth / 350.0)
-            # At most a quarter of each height difference can be exchanged.
-            # This keeps four-neighbor updates stable for long time steps.
-            fraction = -np.expm1(-4 * diffusivity * time_per_area) / 4
-            transfer = fraction * (height[source] - height[destination]) * wet_edge
+            # Bounded diffusion on eight directions avoids alternating
+            # one-cell bars on the shallow shelf during long geological steps.
+            fraction = -np.expm1(-6 * diffusivity * time_per_area) / 6
+            transfer = weight * fraction * (height[source] - height[destination]) * wet_edge
             outgoing[source] += np.maximum(transfer, 0.0)
             outgoing[destination] += np.maximum(-transfer, 0.0)
             transfers.append(transfer)
@@ -814,7 +974,7 @@ class IslandModel:
             out=np.zeros_like(outgoing), where=outgoing > 0,
         )
         change = np.zeros_like(height)
-        for (source, destination, _), transfer in zip(self._neighbors[:2], transfers):
+        for (source, destination, _, _), transfer in zip(self._slope_edges(), transfers):
             limited = transfer * np.where(transfer >= 0, share[source], share[destination])
             change[source] -= limited
             change[destination] += limited
@@ -826,7 +986,7 @@ class IslandModel:
 
     def _ocean_mask(self) -> np.ndarray:
         """Flood the submerged cells reachable from the model boundary."""
-        submerged = self.height < 0.0
+        submerged = self.height <= 0.0
         if submerged.all():
             return submerged
 
@@ -887,7 +1047,8 @@ class IslandModel:
         # The filled surface is a routing aid. Compute stream power from
         # the real bed and suppress incision in standing-water depressions.
         pond_depth = routing_height - self.height
-        slope = self._receiver_slope(primary) * (1 - split) + self._receiver_slope(secondary) * split
+        pond_depth[ocean] = 0.0
+        slope = self._receiver_slope(primary, ocean) * (1 - split) + self._receiver_slope(secondary, ocean) * split
         slope[(pond_depth > 0.05) | ~land] = 0
         return _RiverNetwork(runoff, slope, pond_depth, ocean, edges, rainfall)
 
@@ -901,15 +1062,22 @@ class IslandModel:
         outlet = np.zeros_like(ocean)
         outlet[[0, -1], :] = True
         outlet[:, [0, -1]] = True
-        for source, destination, _ in self._neighbors:
-            outlet[source] |= ocean[destination]
+        shore = np.zeros_like(ocean)
+        for source, destination, _ in self._neighbors[:4]:
+            shore[source] |= ocean[destination]
+        shore &= ~ocean
+        outlet |= shore
         outlet &= ~ocean
 
+        # Rivers enter the ocean at its free surface. An inland pit touching
+        # the sea only at a grid corner must fill to a connected spillway.
+        surface = np.where(ocean, 0.0, self.height)
+        surface[shore] = np.maximum(surface[shore], 1e-6)
         has_descent = outlet | ocean
         for source, destination, _ in self._neighbors:
-            has_descent[source] |= self.height[source] > self.height[destination]
+            has_descent[source] |= ~ocean[destination] & (surface[source] > surface[destination])
         if has_descent.all():
-            return self.height
+            return surface
 
         # A padded frame around all non-ocean cells is sufficient: adjacent
         # ocean cells already mark outlets. Keep large offshore plains out of
@@ -918,7 +1086,7 @@ class IslandModel:
         rows = np.flatnonzero(active.any(axis=1))
         cols = np.flatnonzero(active.any(axis=0))
         region = np.s_[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
-        local_height = self.height[region]
+        local_height = surface[region]
         width = local_height.shape[1] + 2
         offsets = (width, 1, -width, -1, -width - 1, -width + 1, width - 1, width + 1)
         levels = np.pad(local_height, 1).ravel().tolist()
@@ -935,9 +1103,8 @@ class IslandModel:
                     level = max(levels[neighbor], elevation + 1e-6)
                     levels[neighbor] = level
                     heappush(heap, (level, neighbor))
-        filled = self.height.copy()
-        filled[region] = np.asarray(levels).reshape(-1, width)[1:-1, 1:-1]
-        return filled
+        surface[region] = np.asarray(levels).reshape(-1, width)[1:-1, 1:-1]
+        return surface
 
     def _flow_receivers(
         self, surface: np.ndarray, active: np.ndarray | None = None
@@ -954,6 +1121,7 @@ class IslandModel:
                 return primary, secondary, split
             rows = slice(max(0, active_rows[0] - 1), min(self.size, active_rows[-1] + 2))
             cols = slice(max(0, active_cols[0] - 1), min(self.size, active_cols[-1] + 2))
+            active = active[rows, cols]
 
         # Only the island, its inland depressions and one ocean neighbor
         # ring need slope facets. Keep global receiver indices in the view.
@@ -961,9 +1129,13 @@ class IslandModel:
         cells = self._cells[rows, cols]
         first, second, fraction = primary[rows, cols], secondary[rows, cols], split[rows, cols]
         drops = []
-        for source, destination, _ in self._neighbors:
+        for source, destination, distance in self._neighbors:
             difference = np.zeros_like(surface)
             difference[source] = surface[source] - surface[destination]
+            # Mouths cross a shoreline face. A diagonal shortcut could drain
+            # a pond through the corner of its enclosing ridge.
+            if active is not None and distance > 1:
+                difference[source] *= active[destination]
             drops.append(difference)
 
         steepest = np.zeros_like(surface)
@@ -988,7 +1160,7 @@ class IslandModel:
             steepest[steeper] = facet[steeper]
         return primary, secondary, split
 
-    def _receiver_slope(self, receiver: np.ndarray) -> np.ndarray:
+    def _receiver_slope(self, receiver: np.ndarray, ocean: np.ndarray) -> np.ndarray:
         """Slope to the actual receiving cell, excluding artificial spill raises."""
         source = np.flatnonzero(receiver >= 0)
         destination = receiver.ravel()[source]
@@ -996,7 +1168,7 @@ class IslandModel:
         diagonal = (difference != 1) & (difference != self.size)
         distance = self.cell_size * np.where(diagonal, sqrt(2), 1.0)
         heights = self.height.ravel()
-        drop = heights[source] - heights[destination]
+        drop = heights[source] - np.where(ocean.ravel()[destination], 0.0, heights[destination])
         slope = np.zeros_like(self.height)
         slope.flat[source] = np.maximum(drop, 0.0) / distance
         return slope

@@ -1,17 +1,17 @@
 """OpenGL view of the simulation's elevation grid."""
 
 from collections.abc import Iterable
-from math import isfinite, radians, tan
+from math import hypot, isfinite, radians, tan
 
 import numpy as np
 from OpenGL import GL
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QVector3D
+from PySide6.QtGui import QVector3D, QVector4D
 from PySide6.QtWidgets import QApplication
 from pyqtgraph.opengl import GLLinePlotItem, GLMeshItem, GLViewWidget
 
 
-SEA_Z = -0.005
+SEA_Z = 0.0
 PRIMARY_VENT_COLOR = (1.0, 0.76, 0.31, 1.0)
 SECONDARY_VENT_COLOR = (0.39, 0.96, 0.88, 1.0)
 RING_ANGLES = np.linspace(0, 2 * np.pi, 33)
@@ -50,6 +50,7 @@ class TerrainView(GLViewWidget):
         self.setBackgroundColor("#101b27")
         self._grid_shape = None
         self._vertices = None
+        self._scene_top = 0.0
         self._vertical_exaggeration = 1.0
         self._vent_points = np.empty((0, 2))
         self._last_marker_scale = None
@@ -79,6 +80,21 @@ class TerrainView(GLViewWidget):
             elevation=37,
             azimuth=-52,
         )
+
+    def projectionMatrix(self, region, viewport):
+        matrix = super().projectionMatrix(region, viewport)
+        # From offshore, the default depth range can interleave the water and
+        # the terrain even a metre apart. Move the near plane into the empty
+        # air below the camera, keeping its corners clear of the whole scene.
+        distance = self.opts["distance"]
+        clearance = self.cameraPosition().z() - self._scene_top
+        half_width = tan(radians(self.opts["fov"] / 2))
+        corner_distance = hypot(1, half_width, half_width * viewport[3] / viewport[2])
+        near = min(0.25 * distance, 0.9 * clearance / corner_distance)
+        if near > 0.001 * distance:
+            far = 1000 * distance
+            matrix.setRow(2, QVector4D(0, 0, -(far + near) / (far - near), -2 * far * near / (far - near)))
+        return matrix
 
     def focus_cell(self, row: int, col: int):
         """Frame about 1.8 kilometres around a source at its current elevation."""
@@ -193,6 +209,7 @@ class TerrainView(GLViewWidget):
         surface = np.add(height, lava, dtype=np.float32)
         scaled = surface * (vertical_exaggeration / cell_size)
         self._vertices[:, 2] = scaled.ravel()
+        self._scene_top = max(SEA_Z, float(scaled.max())) + 0.05  # Includes the vent rings.
         if grid_changed:
             self.reset_camera()
         elif vertical_exaggeration != self._vertical_exaggeration:

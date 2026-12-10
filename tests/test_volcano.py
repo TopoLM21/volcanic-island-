@@ -155,16 +155,30 @@ class EruptionCycleTests(unittest.TestCase):
         self.assertLess(island.height.max(), 0.0)
         self.assertGreater((island.height + island.lava).max(), 0.0)
 
-        cycle.advance_erosion(500.0)
+        cycle.advance_erosion(2000.0)
 
         self.assertIsNotNone(cycle.first_land_hours)
         self.assertGreater(cycle.first_land_hours, started)
         self.assertLessEqual(cycle.first_land_hours, started + 1.0)
         self.assertFalse(np.any(island.height > 0.0))
         self.assertFalse(np.any(island.lava))
-        self.assertAlmostEqual(cycle.hours, started + 500 * HOURS_PER_YEAR)
+        self.assertAlmostEqual(cycle.hours, started + 2000 * HOURS_PER_YEAR)
         self.assertEqual(cycle.event_log[-1].kind, "cessation")
         self.assertEqual(cycle.event_log[-1].hours, started)
+
+    def test_switch_to_erosion_lets_thick_lava_finish_cooling(self):
+        island = IslandModel(size=21)
+        island.height.fill(100)
+        island.lava.fill(80)
+        island._tube_potential.fill(0.7)
+        cycle = EruptionCycle(island)
+        cycle.first_land_hours = 0
+
+        cycle.advance_erosion(300 / HOURS_PER_YEAR)
+
+        self.assertGreater(island.lava.min(), 1)
+        np.testing.assert_allclose(island.height + island.lava, 180)
+        self.assertAlmostEqual(cycle.hours, 300)
 
     def test_empty_repose_lengths_vary_and_the_seed_reproduces_events(self):
         left = EruptionCycle(IslandModel(size=51, seed=17))

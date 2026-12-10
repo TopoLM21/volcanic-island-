@@ -5,7 +5,7 @@ from math import ceil, cos, exp, hypot, inf, isfinite, log, radians, sin
 from random import Random
 from typing import Literal
 
-from .model import IslandModel, Vent
+from .model import MIN_MOBILE_LAVA_M, IslandModel, Vent
 
 
 HOURS_PER_YEAR = 365.25 * 24
@@ -134,11 +134,12 @@ class EruptionCycle:
         if self.phase == "eruption":
             self._end_episode()
 
-        # Use the same cooling horizon as the lava integrator before the
-        # geological shortcut. Keep resolving first land if a flow can still emerge.
-        cooling_end = min(target, self._hours + 240.0)
-        while self._hours < cooling_end and self.model.lava.any():
-            self._cool_step(cooling_end)
+        # An insulated lobe can keep moving for longer than ten days. Wait
+        # for the residual layer to stall before starting geological erosion.
+        while self._hours < target and self.model.lava.any():
+            self._cool_step(min(target, self._hours + 240.0))
+            if self.model.lava.max() <= MIN_MOBILE_LAVA_M:
+                break
         while self._hours < target and self._lava_could_form_land():
             self._cool_step(target)
 
